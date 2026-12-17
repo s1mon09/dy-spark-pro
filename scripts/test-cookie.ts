@@ -40,8 +40,17 @@ try {
   const context = await browser.newContext()
   await context.addCookies(cookies)
   const page = await context.newPage()
-  await page.goto('https://www.douyin.com/user/self', { waitUntil: 'domcontentloaded', timeout: 90000 })
-  await page.waitForTimeout(9000)
+  await page.goto('https://www.douyin.com/user/self', {
+    waitUntil: 'domcontentloaded',
+    timeout: 90000,
+  })
+  await page
+    .locator('[data-e2e="user-info"] h1, [data-e2e="login-button"]')
+    .first()
+    .waitFor({ state: 'visible', timeout: 20000 })
+    .catch(() => {})
+  await page.waitForTimeout(1500)
+
   const info = await page.evaluate(() => {
     const pick = (selector: string) =>
       (document.querySelector(selector) as HTMLElement | null)?.innerText?.trim() || ''

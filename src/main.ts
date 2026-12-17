@@ -185,7 +185,9 @@ async function main(): Promise<void> {
   const openForAccount = async (account: DouyinAccount): Promise<void> => {
     const accountProfileDir = account.profileDir ?? globalProfileDir
     if (accountProfileDir) {
-      current = { context: await chromium.launchPersistentContext(accountProfileDir, launchOptions) }
+      current = {
+        context: await chromium.launchPersistentContext(accountProfileDir, launchOptions),
+      }
       return
     }
     const browser = await chromium.launch(launchOptions)
@@ -283,6 +285,7 @@ async function runDouyinAccount(
   includeYiyanSource: boolean,
 ): Promise<void> {
   let page: Page | undefined
+  const startedAt = Date.now()
 
   try {
     console.log(`开始执行账号：${account.name}`)
@@ -323,15 +326,40 @@ async function runDouyinAccount(
     }
 
     const searchLocator = page.locator('input.semi-input[placeholder="搜索"]').first()
-    const searchVisible = await searchLocator
-      .waitFor({ state: 'visible', timeout: 60000 })
-      .then(() => true)
-      .catch(() => false)
+    const conversationLocator = page.locator('.conversationConversationItemwrapper').first()
+    // 并行等待搜索框或会话列表，任一先出现就继续；无搜索框的账号不再白等 60 秒。
+    const firstReady = await Promise.race([
+      searchLocator
+        .waitFor({ state: 'visible', timeout: 60000 })
+        .then(() => 'search' as const)
+        .catch(() => null),
+      conversationLocator
+        .waitFor({ state: 'visible', timeout: 60000 })
+        .then(() => 'list' as const)
+        .catch(() => null),
+    ])
 
     // 部分账号的私信页不渲染搜索框（UI 差异），只要会话列表可见就继续走「列表直点」。
-    let searchInput: Locator | null = searchVisible ? searchLocator : null
+    let searchInput: Locator | null = null
+    let listReady = false
+    if (firstReady === 'search') {
+      searchInput = searchLocator
+      listReady = true
+    } else if (firstReady === 'list') {
+      // 列表先出现时再看一眼搜索框，若很快也渲染出来仍优先用搜索。
+      const searchAppeared = await searchLocator
+        .waitFor({ state: 'visible', timeout: 3000 })
+        .then(() => true)
+        .catch(() => false)
+      if (searchAppeared) {
+        searchInput = searchLocator
+      } else {
+        console.log(`[${account.name}] 无搜索框，改用会话列表直点模式`)
+      }
+      listReady = true
+    }
 
-    if (!searchVisible) {
+    if (!listReady) {
       // 记录页面状态，区分登录失效（passport 跳转）、风控挑战页与纯白屏。
       const currentPage = page
       const pageState = await withTimeout(
@@ -343,19 +371,13 @@ async function runDouyinAccount(
         5000,
         '读取页面状态超时',
       ).catch(() => ({ url: currentPage.url(), title: '', bodyText: '' }))
-      const listReady = await page
-        .locator('.conversationConversationItemwrapper')
-        .first()
-        .waitFor({ state: 'visible', timeout: 60000 })
-        .then(() => true)
-        .catch(() => false)
-
-      if (!listReady) {
-        console.log(`[${account.name}] 搜索框与会话列表都未出现，页面状态：${JSON.stringify(pageState)}`)
-        // 渲染进程卡死时同进程关页/开页也会一起挂住，直接交给外层重启整只浏览器。
-        throw new DegradedChatPageError('聊天页未渲染（搜索框与会话列表均不可见，Cookie 也可能已经失效）')
-      }
-      console.log(`[${account.name}] 无搜索框，改用会话列表直点模式`)
+      console.log(
+        `[${account.name}] 搜索框与会话列表都未出现，页面状态：${JSON.stringify(pageState)}`,
+      )
+      // 渲染进程卡死时同进程关页/开页也会一起挂住，直接交给外层重启整只浏览器。
+      throw new DegradedChatPageError(
+        '聊天页未渲染（搜索框与会话列表均不可见，Cookie 也可能已经失效）',
+      )
     }
 
     await waitForChatListReady(page, account.name)
@@ -425,7 +447,13 @@ async function runDouyinAccount(
       if (openResult === 'not-found') {
         if (searchInput) {
           console.log(`[${account.name}] 列表里没找到会话，改用搜索兜底：${targetName}`)
-          openResult = await openConversation(page, searchInput, editorInput, account.name, targetName)
+          openResult = await openConversation(
+            page,
+            searchInput,
+            editorInput,
+            account.name,
+            targetName,
+          )
         } else {
           console.log(`[${account.name}] 列表中没有该会话，且此账号无搜索框：${targetName}`)
         }
@@ -506,7 +534,9 @@ async function runDouyinAccount(
       throw new Error(`以下会话未成功续火，火花可能已经中断：${detail}。${hint}`)
     }
 
-    console.log(`账号执行完成：${account.name}`)
+    console.log(
+      `账号执行完成：${account.name}（耗时 ${Math.round((Date.now() - startedAt) / 1000)} 秒）`,
+    )
   } catch (error) {
     await captureFailureScreenshot(page, account.name)
     throw error
@@ -808,7 +838,9 @@ async function loadSentTargets(accountName: string): Promise<Set<string>> {
     const parsed: unknown = JSON.parse(raw)
 
     return new Set(
-      Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [],
+      Array.isArray(parsed)
+        ? parsed.filter((item): item is string => typeof item === 'string')
+        : [],
     )
   } catch {
     return new Set()
@@ -1018,10 +1050,7 @@ function normalizeMessageTemplate(template: string, sourceName: string): string 
 /**
  * 将消息模板渲染为实际发送的文本。
  */
-export function renderMessageTemplate(
-  template: string,
-  context: MessageTemplateContext,
-): string {
+export function renderMessageTemplate(template: string, context: MessageTemplateContext): string {
   // 定时任务跑在 UTC 时区的 runner 上，日期占位符统一按上海时区计算。
   const now = dayjs().tz('Asia/Shanghai')
   const placeholderValues: Record<MessageTemplatePlaceholder, string> = {
@@ -1041,7 +1070,9 @@ export function renderMessageTemplate(
   // 免得发出「今天是我们第  天」这种残缺句子。
   const keptLines = template.split('\n').filter((line) => {
     const names = [...line.matchAll(MESSAGE_TEMPLATE_PLACEHOLDER_PATTERN)].map((match) => match[1])
-    return names.every((name) => (placeholderValues[name as MessageTemplatePlaceholder] ?? '') !== '')
+    return names.every(
+      (name) => (placeholderValues[name as MessageTemplatePlaceholder] ?? '') !== '',
+    )
   })
 
   return keptLines
@@ -1246,10 +1277,7 @@ export async function scrapeSparkDays(
  */
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error(`${label}（${Math.round(ms / 1000)} 秒）`)),
-      ms,
-    )
+    const timer = setTimeout(() => reject(new Error(`${label}（${Math.round(ms / 1000)} 秒）`)), ms)
     timer.unref?.()
 
     promise.then(
@@ -1269,10 +1297,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
  * 火花徽标是抖音按会话随机下发的，偶尔整场都不渲染。
  * 这种情况下退回最近 7 天出现过的火花好友，避免当天续火中断。
  */
-async function resolveFallbackTargets(
-  accountName: string,
-  exclude: string[],
-): Promise<string[]> {
+async function resolveFallbackTargets(accountName: string, exclude: string[]): Promise<string[]> {
   try {
     const db = new Database(SPARK_HISTORY_DB, { readonly: true })
 
@@ -1289,9 +1314,7 @@ async function resolveFallbackTargets(
       const excluded = new Set(exclude.map(normalizeSparkName))
 
       return rows
-        .filter(
-          (row) => row.lastDay >= cutoff && !excluded.has(normalizeSparkName(row.friend)),
-        )
+        .filter((row) => row.lastDay >= cutoff && !excluded.has(normalizeSparkName(row.friend)))
         .map((row) => row.friend)
     } finally {
       db.close()
@@ -1456,11 +1479,7 @@ function resolveDouyinAccounts(globalMessageTemplate: string | undefined): Douyi
     const legacyCookieText = process.env[DOUYIN_COOKIE_KEY]?.trim()
     const cookies = legacyCookieText
       ? resolveCookieArray(parseJson(legacyCookieText, DOUYIN_COOKIE_KEY), DOUYIN_COOKIE_KEY)
-      : resolveAccountCookiesFromFile(
-          `data/cookies/${name}.json`,
-          name,
-          profileDir !== undefined,
-        )
+      : resolveAccountCookiesFromFile(`data/cookies/${name}.json`, name, profileDir !== undefined)
     return [
       {
         name,
@@ -1502,6 +1521,15 @@ function resolveDouyinAccounts(globalMessageTemplate: string | undefined): Douyi
       typeof accountValue.cookieFile === 'string' && accountValue.cookieFile.trim()
         ? accountValue.cookieFile.trim()
         : `data/cookies/${name}.json`
+    const accountTargetMode = resolveAccountTargetMode(
+      accountValue.targetMode,
+      targetMode,
+      `${sourceName}.targetMode`,
+    )
+    const accountTargetExclude =
+      accountValue.targetExclude !== undefined && accountValue.targetExclude !== null
+        ? resolveStringArray(accountValue.targetExclude, `${sourceName}.targetExclude`)
+        : targetExclude
 
     return {
       name,
@@ -1511,11 +1539,11 @@ function resolveDouyinAccounts(globalMessageTemplate: string | undefined): Douyi
           : resolveAccountCookiesFromFile(cookieFile, name, profileDir !== undefined),
       profileDir,
       targetNames:
-        targetMode === 'auto'
+        accountTargetMode === 'auto'
           ? resolveOptionalTargetNameArray(accountValue.targetNames, `${sourceName}.targetNames`)
           : resolveTargetNameArray(accountValue.targetNames, `${sourceName}.targetNames`),
-      targetMode,
-      targetExclude,
+      targetMode: accountTargetMode,
+      targetExclude: accountTargetExclude,
       messageTemplate: resolveAccountMessageTemplate(
         accountValue.messageTemplate,
         `${sourceName}.messageTemplate`,
@@ -1523,6 +1551,36 @@ function resolveDouyinAccounts(globalMessageTemplate: string | undefined): Douyi
       ),
     }
   })
+}
+
+/**
+ * 解析单个账号的续火目标模式，未配置时沿用全局设置。
+ */
+function resolveAccountTargetMode(
+  value: unknown,
+  globalMode: TargetMode,
+  sourceName: string,
+): TargetMode {
+  if (value === undefined || value === null) {
+    return globalMode
+  }
+
+  if (value === 'auto' || value === 'static') {
+    return value
+  }
+
+  throw new Error(`${sourceName} 只能配置为 auto 或 static`)
+}
+
+/**
+ * 解析字符串数组配置（如 targetExclude）。
+ */
+function resolveStringArray(value: unknown, sourceName: string): string[] {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+    throw new Error(`${sourceName} 必须是字符串数组 JSON`)
+  }
+
+  return (value as string[]).map((item) => item.trim()).filter(Boolean)
 }
 
 /**

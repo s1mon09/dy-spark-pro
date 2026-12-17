@@ -1,0 +1,224 @@
+// 一键体检：检查运行环境、配置和账号登录态，并给出可操作建议。
+// 用法：bun scripts/doctor.ts
+import 'dotenv/config'
+import { chromium } from 'playwright'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+
+type Level = 'ok' | 'warn' | 'fail'
+
+const counts: Record<Level, number> = { ok: 0, warn: 0, fail: 0 }
+const icon: Record<Level, string> = { ok: '✅', warn: '⚠️', fail: '❌' }
+
+function report(level: Level, title: string, detail?: string): void {
+  counts[level] += 1
+  console.log(`${icon[level]} ${title}${detail ? `\n   ${detail}` : ''}`)
+}
+
+console.log('🔍 dy-spark-pro 环境体检\n')
+
+// ---------- 1. 运行环境 ----------
+const bunVersion = process.versions.bun
+if (bunVersion) {
+  report('ok', `Bun ${bunVersion}`)
+} else {
+  report(
+    'fail',
+    '未检测到 Bun 运行时',
+    '请用 bun 运行：bun scripts/doctor.ts（安装：curl -fsSL https://bun.sh/install | bash）',
+  )
+}
+
+if (existsSync('node_modules/playwright')) {
+  report('ok', '依赖已安装')
+} else {
+  report('fail', '未安装依赖', '请执行：bun install')
+}
+
+const browserPath = process.env.PLAYWRIGHT_BROWSER_PATH?.trim()
+try {
+  const executable = browserPath || chromium.executablePath()
+  if (executable && existsSync(executable)) {
+    report('ok', `浏览器可用：${executable}`)
+  } else {
+    report(
+      'fail',
+      '未找到 Chromium 浏览器',
+      '请执行：bunx playwright install chromium（或配置 PLAYWRIGHT_BROWSER_PATH）',
+    )
+  }
+} catch {
+  report('fail', '未找到 Chromium 浏览器', '请执行：bunx playwright install chromium')
+}
+
+// ---------- 2. 配置文件 ----------
+if (!existsSync('.env')) {
+  report('warn', '未找到 .env', '请执行：cp .env.example .env，并配置 DOUYIN_ACCOUNTS')
+} else {
+  report('ok', '.env 已存在')
+}
+
+const headless = process.env.PLAYWRIGHT_HEADLESS?.trim().toLowerCase() !== 'false'
+if (process.platform === 'linux' && !process.env.DISPLAY) {
+  let hasXvfb = false
+  try {
+    execFileSync('sh', ['-c', 'command -v xvfb-run'], { stdio: 'ignore' })
+    hasXvfb = true
+  } catch {
+    hasXvfb = false
+  }
+  if (!headless) {
+    if (hasXvfb) {
+      report(
+        'warn',
+        '无图形界面，但 PLAYWRIGHT_HEADLESS=false',
+        '请用 xvfb-run 启动：xvfb-run -a bun start',
+      )
+    } else {
+      report(
+        'fail',
+        '无图形界面且未安装 xvfb',
+        '请执行：apt-get install -y xvfb，然后使用 xvfb-run 启动；或设置 PLAYWRIGHT_HEADLESS=true',
+      )
+    }
+  } else if (hasXvfb) {
+    report('ok', '无图形界面，使用无头模式运行')
+  }
+}
+
+// ---------- 3. 账号配置 ----------
+interface AccountLike {
+  name?: unknown
+  targetMode?: unknown
+  targetNames?: unknown
+  targetExclude?: unknown
+  cookie?: unknown
+  cookieFile?: unknown
+  profileDir?: unknown
+}
+
+function listAccounts(): AccountLike[] {
+  const raw = process.env.DOUYIN_ACCOUNTS?.trim()
+  if (!raw) {
+    return [{ name: '默认账号' }]
+  }
+  const parsed = JSON.parse(raw) as unknown
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new Error('DOUYIN_ACCOUNTS 必须是非空数组 JSON')
+  }
+  return parsed as AccountLike[]
+}
+
+let accounts: AccountLike[]
+try {
+  accounts = listAccounts()
+  report('ok', `解析到 ${accounts.length} 个账号`)
+} catch (error) {
+  report('fail', '账号配置解析失败', (error as Error).message)
+  accounts = []
+}
+
+for (const account of accounts) {
+  const name = typeof account.name === 'string' && account.name.trim() ? account.name.trim() : '?'
+  console.log(`\n—— 账号「${name}」——`)
+
+  const profileCandidate =
+    typeof account.profileDir === 'string' && account.profileDir.trim()
+      ? account.profileDir.trim()
+      : `.profile-${name}`
+  const hasProfile = existsSync(profileCandidate)
+  const cookieFile =
+    typeof account.cookieFile === 'string' && account.cookieFile.trim()
+      ? account.cookieFile.trim()
+      : join('data', 'cookies', `${name}.json`)
+  const hasCookieFile = existsSync(cookieFile)
+  const hasCookieField = Array.isArray(account.cookie) && account.cookie.length > 0
+
+  if (hasProfile) {
+    report('ok', `浏览器配置目录存在：${profileCandidate}`)
+  } else {
+    report(
+      'warn',
+      `未找到浏览器配置目录：${profileCandidate}`,
+      `扫码登录后会生成：bun scripts/login-qr.ts "${name}"`,
+    )
+  }
+
+  if (hasCookieFile) {
+    try {
+      const text = readFileSync(cookieFile, 'utf8')
+      const cookies = JSON.parse(text) as Array<{ name?: string; value?: string }>
+      const hasSession =
+        Array.isArray(cookies) && cookies.some((c) => c.name === 'sessionid' && c.value)
+      const ageDays = Math.floor((Date.now() - statSync(cookieFile).mtimeMs) / 86400000)
+      if (hasSession) {
+        report('ok', `Cookie 文件有效：${cookieFile}（${cookies.length} 条，${ageDays} 天前导出）`)
+        if (ageDays >= 14) {
+          report(
+            'warn',
+            'Cookie 已导出超过 14 天，可能即将过期',
+            `失效后重新登录：bun scripts/login-qr.ts "${name}"`,
+          )
+        }
+      } else {
+        report(
+          'warn',
+          `Cookie 文件中缺少 sessionid：${cookieFile}`,
+          `请重新扫码登录：bun scripts/login-qr.ts "${name}"`,
+        )
+      }
+    } catch (error) {
+      report('fail', `Cookie 文件解析失败：${cookieFile}`, (error as Error).message)
+    }
+  } else if (hasCookieField) {
+    report('ok', '使用 .env 中配置的 cookie 字段')
+  } else if (!hasProfile) {
+    report('fail', '该账号没有任何登录态', `请先扫码登录：bun scripts/login-qr.ts "${name}"`)
+  }
+
+  // 目标配置检查
+  const mode =
+    typeof account.targetMode === 'string'
+      ? account.targetMode
+      : process.env.DOUYIN_TARGET_MODE || 'static'
+  if (mode === 'static' && !Array.isArray(account.targetNames)) {
+    const legacy = process.env.DOUYIN_TARGET_NAMES?.trim()
+    if (!legacy) {
+      report(
+        'warn',
+        'static 模式但没有配置 targetNames',
+        '请在账号配置里添加 targetNames，或把 targetMode 改为 auto',
+      )
+    }
+  }
+  if (mode === 'auto' && account.targetNames === undefined) {
+    report('ok', '自动模式（按会话列表火花标记选人）')
+  }
+
+  if (hasProfile && headless) {
+    report(
+      'warn',
+      '使用 profile 登录态但当前是无头模式',
+      '若出现被踢下线/白屏/风控，建议设置 PLAYWRIGHT_HEADLESS=false（服务器配合 xvfb-run）',
+    )
+  }
+}
+
+// ---------- 4. 数据目录 ----------
+console.log('')
+if (existsSync('data')) {
+  report('ok', 'data 目录存在')
+} else {
+  report('ok', 'data 目录尚未创建（首次运行或扫码登录时自动创建）')
+}
+
+// ---------- 总结 ----------
+console.log('\n——————————————')
+console.log(`体检完成：${counts.ok} 项正常，${counts.warn} 项提醒，${counts.fail} 项需要处理`)
+if (counts.fail > 0) {
+  console.log('请先按上面的 ❌ 项处理后再运行续火')
+  process.exitCode = 1
+} else if (counts.ok > 0) {
+  console.log('环境基本就绪，可以运行：bun start')
+}

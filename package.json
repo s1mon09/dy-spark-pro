@@ -7,6 +7,7 @@
     "login": "bun scripts/login-qr.ts",
     "verify": "bun scripts/verify-accounts.ts",
     "whoami": "bun scripts/whoami.ts",
+    "doctor": "bun scripts/doctor.ts",
     "board": "bun scripts/spark-board.ts",
     "collect": "bun scripts/collect-spark.ts",
     "dbstat": "bun scripts/dbstat.ts",
@@ -22,8 +23,8 @@
     "playwright": "1.61.0"
   },
   "devDependencies": {
-    "@types/node": "24.13.3",
     "@types/bun": "latest",
+    "@types/node": "24.13.3",
     "oxfmt": "0.59.0",
     "oxlint": "1.74.0",
     "typescript": "7.0.2"

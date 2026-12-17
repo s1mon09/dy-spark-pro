@@ -69,13 +69,19 @@ async function checkAccount(account: AccountInput): Promise<{ ok: boolean; detai
   try {
     const ownProfile = `.profile-${account.name}`
     const profileDir =
-      account.profileDir || (existsSync(ownProfile) ? ownProfile : existsSync('.profile') ? '.profile' : undefined)
+      account.profileDir ||
+      (existsSync(ownProfile) ? ownProfile : existsSync('.profile') ? '.profile' : undefined)
 
     if (profileDir) {
-      context = await chromium.launchPersistentContext(profileDir, { ...launchOptions, headless: true })
+      context = await chromium.launchPersistentContext(profileDir, {
+        ...launchOptions,
+        headless: true,
+      })
     } else {
       const cookieFile = account.cookieFile || join('data', 'cookies', `${account.name}.json`)
-      const rawCookies = account.cookie ?? (existsSync(cookieFile) ? JSON.parse(readFileSync(cookieFile, 'utf8')) : null)
+      const rawCookies =
+        account.cookie ??
+        (existsSync(cookieFile) ? JSON.parse(readFileSync(cookieFile, 'utf8')) : null)
       if (!rawCookies) {
         return { ok: false, detail: `找不到 Cookie 文件 ${cookieFile}，请先扫码登录` }
       }
@@ -85,11 +91,22 @@ async function checkAccount(account: AccountInput): Promise<{ ok: boolean; detai
     }
 
     const page = context.pages?.()[0] || (await context.newPage())
+    const startedAt = Date.now()
     // 先打开首页完成 SPA 鉴权，再进私信页（直接访问子页常见重定向回首页）。
-    await page.goto('https://creator.douyin.com/', { waitUntil: 'domcontentloaded', timeout: 120000 }).catch(() => {})
-    await page.waitForTimeout(6000)
+    await page
+      .goto('https://creator.douyin.com/', { waitUntil: 'domcontentloaded', timeout: 120000 })
+      .catch(() => {})
+    await page.waitForTimeout(4000)
     await page.goto(CHAT_PAGE, { waitUntil: 'domcontentloaded', timeout: 120000 })
-    await page.waitForTimeout(28000)
+
+    // 事件驱动等待：会话列表或搜索框任一出现即可（最长 90 秒），比固定等待更快也更稳。
+    const list = page.locator('.conversationConversationItemwrapper').first()
+    const search = page.locator('input.semi-input[placeholder="搜索"]').first()
+    await Promise.race([
+      list.waitFor({ state: 'visible', timeout: 90000 }).catch(() => {}),
+      search.waitFor({ state: 'visible', timeout: 90000 }).catch(() => {}),
+    ])
+    await page.waitForTimeout(2500)
 
     const state = await page.evaluate(() => ({
       title: document.title,
@@ -100,9 +117,10 @@ async function checkAccount(account: AccountInput): Promise<{ ok: boolean; detai
 
     const bad = state.body.includes('页面暂时无法打开') || state.body.includes('重新登录')
     const mode = profileDir ? `profile(${profileDir})` : 'cookie'
+    const elapsed = Math.round((Date.now() - startedAt) / 1000)
     return {
       ok: !bad,
-      detail: `${mode} 标题=${state.title} 会话=${state.rows} 搜索框=${state.hasSearch}${bad ? ' 登录已失效' : ''}`,
+      detail: `${mode} 会话=${state.rows} 搜索框=${state.hasSearch} 耗时=${elapsed}s${bad ? ' 登录已失效' : ''}`,
     }
   } catch (error) {
     return { ok: false, detail: '异常 ' + (error as Error).message.split('\n')[0] }

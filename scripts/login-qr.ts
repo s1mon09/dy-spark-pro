@@ -2,17 +2,37 @@
 //
 // 用法：
 //   bun scripts/login-qr.ts [账号名] [二维码页面端口]
-//   例：bun scripts/login-qr.ts 我的账号
+//   账号名省略时自动取 .env 中第一个账号名，没有则用「默认账号」
 //
 // 产出：
 //   .profile-<账号名>/             浏览器持久化配置（设备指纹）
 //   data/cookies/<账号名>.json     登录 Cookie，src/main.ts 启动时自动读取并注入
+import 'dotenv/config'
 import { chromium } from 'playwright'
 import { createServer, type Server } from 'node:http'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 
-const accountName = process.argv[2]?.trim() || '默认账号'
+function resolveAccountName(): string {
+  const fromArg = process.argv[2]?.trim()
+  if (fromArg) return fromArg
+
+  const raw = process.env.DOUYIN_ACCOUNTS?.trim()
+  if (raw) {
+    try {
+      const accounts = JSON.parse(raw) as Array<{ name?: string }>
+      const first = accounts.find((a) => typeof a?.name === 'string' && a.name.trim())?.name?.trim()
+      if (first) return first
+    } catch {
+      // .env 配置有误时忽略，使用默认账号名，由 doctor 命令负责详细提示
+    }
+  }
+
+  return '默认账号'
+}
+
+const accountName = resolveAccountName()
 const port = Number(process.argv[3] ?? process.env.QR_PORT ?? 8099)
 const profileDir = `.profile-${accountName}`
 const cookieFile = join('data', 'cookies', `${accountName}.json`)
@@ -39,6 +59,18 @@ const pageHtml = `<!doctype html>
 <div style="padding:10px;font-size:13px;color:#888">二维码每 25 秒自动刷新，请在手机上确认登录</div>
 </body></html>`
 
+function lanPageUrls(): string[] {
+  const urls: string[] = []
+  for (const list of Object.values(networkInterfaces())) {
+    for (const info of list ?? []) {
+      if (info.family === 'IPv4' && !info.internal) {
+        urls.push(`http://${info.address}:${port}/`)
+      }
+    }
+  }
+  return urls
+}
+
 let qrServer: Server | undefined
 if (port > 0) {
   qrServer = createServer((req, res) => {
@@ -61,7 +93,12 @@ if (port > 0) {
       qrServer!.once('error', reject)
       qrServer!.listen(port, '0.0.0.0', () => resolve())
     })
-    console.log(`手机扫码页面已启动：http://<本机IP>:${port}/\n`)
+    const urls = lanPageUrls()
+    console.log('📱 手机扫码页面已启动（同局域网任选一个地址）：')
+    for (const url of urls.length > 0 ? urls : [`http://127.0.0.1:${port}/`]) {
+      console.log(`   ${url}`)
+    }
+    console.log('')
   } catch (error) {
     console.warn(`二维码页面启动失败（端口 ${port} 可能已被占用）：${(error as Error).message}\n`)
     qrServer = undefined
@@ -77,14 +114,27 @@ const ctx = await chromium.launchPersistentContext(profileDir, {
 })
 const page = ctx.pages()[0] || (await ctx.newPage())
 
+let pageClosed = false
+process.on('SIGINT', () => {
+  console.log('\n已取消扫码登录')
+  pageClosed = true
+  void ctx.close().catch(() => {})
+  qrServer?.close()
+})
+
 const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
-  Promise.race([promise.catch(() => fallback), new Promise<T>((r) => setTimeout(() => r(fallback), ms))])
+  Promise.race([
+    promise.catch(() => fallback),
+    new Promise<T>((r) => setTimeout(() => r(fallback), ms)),
+  ])
 
 const clickLogin = () =>
   withTimeout(
     page.evaluate(() => {
       const els = Array.from(document.querySelectorAll('button,div,span,a'))
-      const target = els.find((el) => /^(登录|登录抖音|立即登录)$/.test((el.textContent || '').trim()))
+      const target = els.find((el) =>
+        /^(登录|登录抖音|立即登录)$/.test((el.textContent || '').trim()),
+      )
       if (target) {
         ;(target as HTMLElement).click()
         return true
@@ -92,6 +142,27 @@ const clickLogin = () =>
       return false
     }),
     5000,
+    false,
+  )
+
+const hasQrCandidate = () =>
+  withTimeout(
+    page.evaluate(() => {
+      const all = Array.from(
+        document.querySelectorAll('canvas, img, [class*="qr"], [class*="Qr"], [class*="QR"]'),
+      )
+      return all.some((el) => {
+        const rect = (el as HTMLElement).getBoundingClientRect()
+        return (
+          rect.width >= 80 &&
+          rect.width <= 420 &&
+          rect.top >= 0 &&
+          rect.left >= 0 &&
+          Math.abs(rect.width - rect.height) <= Math.max(8, rect.width * 0.12)
+        )
+      })
+    }),
+    4000,
     false,
   )
 
@@ -155,20 +226,29 @@ console.log('正在打开抖音登录页…')
 await page
   .goto('https://creator.douyin.com/', { waitUntil: 'domcontentloaded', timeout: 120000 })
   .catch(() => {})
-await page.waitForTimeout(9000)
+await page.waitForTimeout(2500)
 
-for (let k = 0; k < 3; k += 1) {
-  if (await clickLogin()) {
+// 二维码弹窗可能自动出现，也可能需要点「登录」；最多等 40 秒直至出现二维码元素。
+let qrShown = false
+for (let k = 0; k < 26; k += 1) {
+  if (pageClosed) break
+  if (await hasQrCandidate()) {
+    qrShown = true
     break
   }
-  await page.waitForTimeout(3000)
+  await clickLogin()
+  await page.waitForTimeout(1500)
 }
-await page.waitForTimeout(7000)
+if (qrShown) {
+  console.log('二维码已出现，请用抖音 App 扫码并在手机上确认登录\n')
+} else {
+  console.log('暂未检测到二维码，继续尝试刷新页面…\n')
+}
 
 let logged = false
 let lastCheck = 0
 
-for (let i = 0; i < 900; i += 1) {
+for (let i = 0; i < 900 && !pageClosed; i += 1) {
   await captureQr()
 
   // 登录 Cookie 是 httpOnly，document.cookie 读不到，必须从浏览器 Cookie 存储里检查。
@@ -210,9 +290,9 @@ for (let i = 0; i < 900; i += 1) {
         await page
           .goto('https://creator.douyin.com/', { waitUntil: 'domcontentloaded', timeout: 90000 })
           .catch(() => {})
-        await page.waitForTimeout(6000)
+        await page.waitForTimeout(3000)
         await clickLogin()
-        await page.waitForTimeout(6000)
+        await page.waitForTimeout(3000)
       }
     }
     lastCheck = Date.now()
@@ -250,12 +330,10 @@ if (logged) {
   console.log('\n✅ 登录成功')
   console.log(`   已保存 ${exported.length} 条 Cookie：${cookieFile}`)
   console.log('\n下一步：')
-  console.log(`   1. 在 .env 中配置账号，例如：`)
-  console.log(
-    `      DOUYIN_ACCOUNTS=[{"name":"${accountName}","targetMode":"auto"}]`,
-  )
+  console.log('   1. 在 .env 中配置账号，例如：')
+  console.log(`      DOUYIN_ACCOUNTS=[{"name":"${accountName}","targetMode":"auto"}]`)
   console.log('   2. 运行 bun start 开始续火')
-  console.log('   3. 可用 bun run whoami 确认当前登录的账号')
+  console.log('   3. 可用 bun run verify 检查账号登录态')
 
   // 额外校验一次创作中心私信页是否可打开，方便排查设备信任问题。
   await page
@@ -264,7 +342,15 @@ if (logged) {
       timeout: 120000,
     })
     .catch(() => {})
-  await page.waitForTimeout(15000)
+  await withTimeout(
+    page
+      .locator('.conversationConversationItemwrapper')
+      .first()
+      .waitFor({ state: 'visible', timeout: 45000 })
+      .catch(() => {}),
+    50000,
+    undefined,
+  )
   const check = await withTimeout(
     page.evaluate(() => ({
       title: document.title,
@@ -274,11 +360,18 @@ if (logged) {
     { title: '', rows: 0 },
   )
   console.log(`\n创作者中心私信页自检：标题「${check.title}」，会话列表 ${check.rows} 条`)
-} else {
+  if (check.rows === 0) {
+    console.log(
+      '⚠ 未渲染出会话列表：可能设备尚未被信任或页面加载较慢，可稍后用 bun run verify 复查',
+    )
+  }
+} else if (!pageClosed) {
   console.log('\n⏱ 等待扫码超时，请重新运行命令获取新的二维码')
   process.exitCode = 1
 }
 
 await ctx.close().catch(() => {})
 qrServer?.close()
-console.log('\n结束')
+if (!pageClosed) {
+  console.log('\n结束')
+}

@@ -8,7 +8,8 @@
 
 ## ✨ 特性
 
-- 🔐 **扫码登录**：打开二维码页面，手机抖音扫码确认即可，不用再手动导出 Cookie
+- 🔐 **扫码登录**：打开二维码页面，手机抖音扫码确认即可，不用再手动导出 Cookie；自动识别 `.env` 账号名、自动打印局域网扫码地址、Ctrl+C 随时取消
+- 🩺 **环境体检**：`bun run doctor` 一键检查依赖、浏览器、配置与账号登录态，并给出下一步操作建议
 - 👥 **多账号支持**：每个账号独立浏览器配置、独立 Cookie、独立火花记录，互不串号
 - 🎯 **自动选人**：自动识别会话列表里带火花标记的好友，好友改昵称也不影响；也支持固定名单
 - 💬 **消息模板**：支持一言、火花天数、节日祝福、生日祝福等占位符
@@ -50,17 +51,24 @@ bunx playwright install chromium
 
 ```bash
 # 单账号（账号名可自定义，建议用英文或拼音，方便用于目录名）
+# 省略账号名时，会自动使用 .env 中 DOUYIN_ACCOUNTS 的第一个账号名
 bun scripts/login-qr.ts 我的账号
 
 # Linux 服务器无图形界面时
 xvfb-run -a bun scripts/login-qr.ts 我的账号
+
+# 自定义二维码页面端口（默认 8099）
+bun scripts/login-qr.ts 我的账号 8100
 ```
 
 运行后：
 
+- 终端会打印账号名、浏览器配置目录和 Cookie 保存位置，方便确认没有登错号
 - 如果本机有图形界面，会直接弹出浏览器显示二维码
-- 同时启动一个网页二维码页面（默认 `http://<本机IP>:8099/`），可以用手机浏览器打开后扫码
+- 同时启动一个网页二维码页面，并直接列出本机所有局域网地址（如 `http://192.168.1.10:8099/`），用手机浏览器打开任一地址即可扫码
+- 脚本会自动等待二维码出现并截取高清二维码，无需手动查找
 - 用**抖音 App 扫一扫**，并在手机上点击**确认登录**
+- 中途不想登录了，按 `Ctrl+C` 即可安全退出
 
 登录成功后会提示：
 
@@ -68,6 +76,8 @@ xvfb-run -a bun scripts/login-qr.ts 我的账号
 ✅ 登录成功
    已保存 xx 条 Cookie：data/cookies/我的账号.json
 ```
+
+随后脚本会自动打开一次创作者中心私信页做自检，输出会话列表条数；如果为 0 会提醒你稍后用 `bun run verify` 复查。
 
 同时生成两个文件（已加入 `.gitignore`，不会被提交）：
 
@@ -88,21 +98,30 @@ DOUYIN_ACCOUNTS=[{"name":"我的账号","targetMode":"auto"}]
 
 > `targetMode: "auto"` 会自动找出会话列表里带火花标记的好友；也可以用 `"static"` 指定固定好友名单，详见下方配置说明。
 
-### 4. 运行
+### 4. 环境体检（推荐）
+
+```bash
+bun run doctor
+```
+
+检查 Bun 版本、依赖、Chromium、`.env` 配置和每个账号的登录态，逐项给出 ✅ / ⚠️ / ❌ 和修复建议。所有 ❌ 项处理完再运行续火。
+
+### 5. 运行
 
 ```bash
 bun start
 ```
 
-脚本会打开创作者中心私信页，自动续火并打印每个好友的发送结果。同一天重复运行会自动跳过已发送的好友，不会打扰对方。
+脚本会打开创作者中心私信页，自动续火并打印每个好友的发送结果。同一天重复运行会自动跳过已发送的好友，不会打扰对方。每个账号执行完成后会输出耗时（如 `耗时 42 秒`），方便观察性能。
 
 ## 📖 常用命令
 
 | 命令 | 作用 |
 | --- | --- |
 | `bun start` | 执行一次续火 |
-| `bun scripts/login-qr.ts <账号名>` | 扫码登录 / 重新登录某个账号 |
-| `bun run verify` | 校验所有账号登录态是否有效 |
+| `bun run doctor` | 一键体检：环境、配置与账号登录态 |
+| `bun scripts/login-qr.ts <账号名>` | 扫码登录 / 重新登录某个账号（账号名可省略） |
+| `bun run verify` | 校验所有账号登录态是否有效（事件驱动等待，就绪即返回） |
 | `bun run whoami [账号名]` | 查看某个浏览器配置当前登录的抖音账号 |
 | `bun run collect [账号名]` | 只抓取火花天数写入数据库，不发消息 |
 | `bun run dbstat` | 命令行查看火花数据库概况 |
@@ -129,10 +148,10 @@ JSON 数组，每个元素是一个账号：
 | `cookieFile` | 自定义 Cookie 文件路径，默认 `data/cookies/<name>.json` |
 | `profileDir` | 自定义浏览器配置目录，默认 `.profile-<name>` |
 
-多账号示例：
+多账号示例（每个账号可单独设置 `targetMode` / `targetExclude` / `targetNames` / 消息模板）：
 
 ```env
-DOUYIN_ACCOUNTS=[{"name":"账号A","targetMode":"auto"},{"name":"账号B","targetMode":"static","targetNames":["好友1","好友2"]}]
+DOUYIN_ACCOUNTS=[{"name":"账号A","targetMode":"auto","targetExclude":["不想续的人"]},{"name":"账号B","targetMode":"static","targetNames":["好友1","好友2"]}]
 ```
 
 ### 消息模板 `SPARK_MESSAGE_TEMPLATE`
@@ -220,6 +239,7 @@ dy-spark-pro/
 │  └─ types/                类型定义
 ├─ scripts/
 │  ├─ login-qr.ts           扫码登录并导出 Cookie
+│  ├─ doctor.ts             一键体检环境、配置与登录态
 │  ├─ verify-accounts.ts    校验账号登录态
 │  ├─ whoami.ts             查看当前登录账号
 │  ├─ export-cookies.ts     手动导出 Cookie
@@ -247,6 +267,9 @@ dy-spark-pro/
 
 ## ❓ 常见问题
 
+**不知道哪一步没配好？**
+先运行 `bun run doctor`，它会逐项检查并告诉你具体该执行什么命令。
+
 **扫码后一直提示没登录？**
 登录 Cookie 是 httpOnly，脚本不会通过页面 JS 判断，而是读取浏览器 Cookie 存储。请确认在手机上点了"确认登录"，并等待页面提示"✅ 登录成功"。
 
@@ -270,6 +293,9 @@ dy-spark-pro/
 
 **Linux 上运行提示没有 DISPLAY？**
 使用 `xvfb-run -a bun scripts/login-qr.ts ...` 和 `xvfb-run -a bun start`，或把 `PLAYWRIGHT_HEADLESS` 设为 `true`。
+
+**为什么验证/登录比之前快了？**
+脚本改为事件驱动等待：会话列表、搜索框或登录态一就绪就继续，不再固定死等；`verify` 和 `whoami` 都会在条件满足后立刻返回。续火时每个账号独占一个浏览器上下文，跑完立即关闭，避免多账号互相污染。
 
 ## ⚠️ 免责声明
 

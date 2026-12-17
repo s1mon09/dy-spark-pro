@@ -7,7 +7,8 @@ import { existsSync } from 'node:fs'
 const accountName = process.argv[2]?.trim()
 const ownProfile = accountName ? `.profile-${accountName}` : '.profile'
 const profileDir =
-  process.env.DOUYIN_PROFILE_DIR || (existsSync(ownProfile) ? ownProfile : existsSync('.profile') ? '.profile' : ownProfile)
+  process.env.DOUYIN_PROFILE_DIR ||
+  (existsSync(ownProfile) ? ownProfile : existsSync('.profile') ? '.profile' : ownProfile)
 
 const ctx = await chromium.launchPersistentContext(profileDir, {
   headless: true,
@@ -23,17 +24,27 @@ const ctx = await chromium.launchPersistentContext(profileDir, {
 const page = ctx.pages()[0] || (await ctx.newPage())
 
 try {
-  await page.goto('https://www.douyin.com/user/self', { waitUntil: 'domcontentloaded', timeout: 90000 })
-  await page.waitForTimeout(9000)
+  await page.goto('https://www.douyin.com/user/self', {
+    waitUntil: 'domcontentloaded',
+    timeout: 90000,
+  })
+  // 等昵称或登录按钮任一出现即可，避免固定等待。
+  await page
+    .locator('[data-e2e="user-info"] h1, [data-e2e="login-button"]')
+    .first()
+    .waitFor({ state: 'visible', timeout: 20000 })
+    .catch(() => {})
+  await page.waitForTimeout(1500)
+
   const info = await page.evaluate(() => {
     const pick = (selector: string) =>
       (document.querySelector(selector) as HTMLElement | null)?.innerText?.trim() || ''
     return {
-      title: document.title,
       nickname: pick('[data-e2e="user-info"] h1') || pick('h1'),
       loginBtn: !!document.querySelector('[data-e2e="login-button"]'),
     }
   })
+
   console.log(`配置：${profileDir}`)
   console.log(`昵称：${info.nickname || '（未登录）'}`)
   console.log(`登录按钮存在：${info.loginBtn}`)
