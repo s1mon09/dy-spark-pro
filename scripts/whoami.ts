@@ -4,6 +4,7 @@ import 'dotenv/config'
 import { chromium } from 'playwright'
 import { existsSync } from 'node:fs'
 import { resolveDefaultAccountName } from '../src/config'
+import { browserConfigFromEnv, toLaunchOptions } from '../src/browser'
 
 const accountName = process.argv[2]?.trim() || resolveDefaultAccountName()
 const ownProfile = accountName ? `.profile-${accountName}` : '.profile'
@@ -11,17 +12,7 @@ const profileDir =
   process.env.DOUYIN_PROFILE_DIR ||
   (existsSync(ownProfile) ? ownProfile : existsSync('.profile') ? '.profile' : ownProfile)
 
-const ctx = await chromium.launchPersistentContext(profileDir, {
-  headless: true,
-  channel: 'chromium' as const,
-  args: [
-    '--disable-blink-features=AutomationControlled',
-    '--disable-renderer-backgrounding',
-    '--disable-backgrounding-occluded-windows',
-    '--disable-background-timer-throttling',
-    '--window-size=1280,800',
-  ],
-})
+const ctx = await chromium.launchPersistentContext(profileDir, toLaunchOptions(browserConfigFromEnv()))
 const page = ctx.pages()[0] || (await ctx.newPage())
 
 try {

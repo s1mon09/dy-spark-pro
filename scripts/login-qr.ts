@@ -15,6 +15,7 @@ import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { loadAccountsConfig } from '../src/config'
 import { normalizePlaywrightCookies } from '../src/cookie-format'
+import { browserConfigFromEnv, toLaunchOptions } from '../src/browser'
 
 function resolveAccountName(): string {
   const fromArg = process.argv[2]?.trim()
@@ -265,12 +266,15 @@ if (port > 0) {
   }
 }
 
+// 扫码必须在有头窗口里渲染二维码，因此强制有头；通道/反自动化参数与运行时共享同一套策略。
+// 无图形界面时仍需 xvfb-run（脚本开头已提示），auto 模式在这里不改变"强制有头"的语义。
+const loginLaunch = toLaunchOptions(
+  browserConfigFromEnv({ forceHeaded: true, windowSize: '1280,900' }),
+)
 const ctx = await chromium.launchPersistentContext(profileDir, {
-  headless: false,
-  channel: 'chromium' as const,
+  ...loginLaunch,
   viewport: { width: 1280, height: 900 },
   deviceScaleFactor: 3,
-  args: ['--disable-blink-features=AutomationControlled', '--window-size=1280,900'],
 })
 const page = ctx.pages()[0] || (await ctx.newPage())
 

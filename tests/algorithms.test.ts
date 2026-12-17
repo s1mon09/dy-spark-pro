@@ -16,6 +16,12 @@ import {
   normalizeSameSite,
 } from '../src/cookie-format'
 import {
+  buildBrowserLaunchConfig,
+  resolveBrowserChannel,
+  resolveHeadlessMode,
+  toLaunchOptions,
+} from '../src/browser'
+import {
   isEditorCleared,
   normalizeMessageTemplate,
   normalizeSparkName,
@@ -418,5 +424,73 @@ describe('normalizePlaywrightCookies 扫码导出规范化', () => {
       },
     ])
     expect(pw).toEqual(ce)
+  })
+})
+
+// ---------- browser.ts：统一浏览器配置（多设备/多通道适配） ----------
+
+describe('resolveBrowserChannel 浏览器通道', () => {
+  test('默认与未知值回退 chromium', () => {
+    expect(resolveBrowserChannel(undefined)).toBe('chromium')
+    expect(resolveBrowserChannel('  ')).toBe('chromium')
+    expect(resolveBrowserChannel('firefox')).toBe('chromium')
+  })
+
+  test('支持 chrome / msedge，大小写不敏感', () => {
+    expect(resolveBrowserChannel('chrome')).toBe('chrome')
+    expect(resolveBrowserChannel('CHROME')).toBe('chrome')
+    expect(resolveBrowserChannel('msedge')).toBe('msedge')
+  })
+})
+
+describe('resolveHeadlessMode 无头模式自适应', () => {
+  test('未设置与 true → 无头', () => {
+    expect(resolveHeadlessMode(undefined)).toBe(true)
+    expect(resolveHeadlessMode('true')).toBe(true)
+    expect(resolveHeadlessMode('garbage')).toBe(true)
+  })
+
+  test('false → 有头', () => {
+    expect(resolveHeadlessMode('false')).toBe(false)
+  })
+
+  test('auto：Linux 无 DISPLAY 无头，有 DISPLAY 有头', () => {
+    expect(resolveHeadlessMode('auto', { platform: 'linux', DISPLAY: '' })).toBe(true)
+    expect(resolveHeadlessMode('auto', { platform: 'linux', DISPLAY: ':0' })).toBe(false)
+  })
+
+  test('auto：Windows/macOS 默认有头', () => {
+    expect(resolveHeadlessMode('auto', { platform: 'win32' })).toBe(false)
+    expect(resolveHeadlessMode('auto', { platform: 'darwin' })).toBe(false)
+  })
+})
+
+describe('buildBrowserLaunchConfig 统一启动配置', () => {
+  test('反自动化参数齐全且窗口尺寸可配', () => {
+    const cfg = buildBrowserLaunchConfig()
+    expect(cfg.args).toContain('--disable-blink-features=AutomationControlled')
+    expect(cfg.args).toContain('--disable-renderer-backgrounding')
+    expect(cfg.args).toContain('--disable-background-timer-throttling')
+    expect(cfg.args).toContain('--window-size=1280,800')
+    expect(buildBrowserLaunchConfig({ windowSize: '1920,1080' }).args).toContain('--window-size=1920,1080')
+  })
+
+  test('自定义 path 优先于 channel，二者不同时出现', () => {
+    const cfg = buildBrowserLaunchConfig({ browser: 'chrome', browserPath: '/opt/chrome/bin' })
+    expect(cfg.executablePath).toBe('/opt/chrome/bin')
+    const opts = toLaunchOptions(cfg)
+    expect('executablePath' in opts).toBe(true)
+    expect('channel' in opts).toBe(false)
+  })
+
+  test('无 path 时用 channel', () => {
+    const opts = toLaunchOptions(buildBrowserLaunchConfig({ browser: 'msedge' }))
+    expect('channel' in opts).toBe(true)
+    expect(opts.channel).toBe('msedge')
+  })
+
+  test('扫码场景 forceHeaded 覆盖无头配置', () => {
+    const cfg = buildBrowserLaunchConfig({ headless: 'true', forceHeaded: true })
+    expect(cfg.headless).toBe(false)
   })
 })

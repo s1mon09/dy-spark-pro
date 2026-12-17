@@ -5,6 +5,7 @@ import { chromium } from 'playwright'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadAccountsConfig } from '../src/config'
+import { browserConfigFromEnv, toLaunchOptions } from '../src/browser'
 
 interface AccountInput {
   name: string
@@ -73,16 +74,7 @@ const toPlaywrightCookies = (cookies: any[]) =>
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-const launchOptions = {
-  channel: 'chromium' as const,
-  args: [
-    '--disable-blink-features=AutomationControlled',
-    '--disable-renderer-backgrounding',
-    '--disable-backgrounding-occluded-windows',
-    '--disable-background-timer-throttling',
-    '--window-size=1280,800',
-  ],
-}
+const launchOptions = toLaunchOptions(browserConfigFromEnv())
 
 async function checkAccount(account: AccountInput): Promise<{ ok: boolean; detail: string }> {
   let context: any

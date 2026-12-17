@@ -220,11 +220,22 @@ BARK_NOTIFY_COMMAND=/usr/local/bin/my-notify
 SPARK_DAILY_DIGEST=false
 ```
 
-### 浏览器模式
+### 浏览器模式与多设备适配
 
-- `PLAYWRIGHT_HEADLESS=true`（默认）：后台运行，速度快
-- `PLAYWRIGHT_HEADLESS=false`：显示浏览器窗口，方便调试
-- 如果遇到登录态被踢、页面白屏或频繁风控，建议把**扫码登录和运行时都设为有头模式**（`PLAYWRIGHT_HEADLESS=false`，服务器用 `xvfb-run`），保持浏览器指纹一致
+所有脚本共用同一套浏览器启动配置（`src/browser.ts`），换设备、换系统时行为一致：
+
+| 变量 | 取值 | 说明 |
+| --- | --- | --- |
+| `PLAYWRIGHT_HEADLESS` | `true`（默认）/ `false` / `auto` | `auto`=检测到图形界面时有头、服务器无界面时自动无头，适合同一份配置在多设备间迁移 |
+| `PLAYWRIGHT_BROWSER` | `chromium`（默认）/ `chrome` / `msedge` | 选择浏览器通道，用你本机已安装的浏览器，避免重复下载 |
+| `PLAYWRIGHT_BROWSER_PATH` | 可执行文件路径 | 自定义浏览器（优先级高于通道）；Windows/macOS 上的 Chrome 路径见 `.env.example` |
+| `PLAYWRIGHT_WINDOW_SIZE` | `1280,800` | 窗口尺寸，小屏设备可调小 |
+
+- 有图形界面的电脑（Windows/macOS/桌面 Linux）：默认无头即可；想看窗口调试设 `PLAYWRIGHT_HEADLESS=false` 或 `auto`。
+- 无图形界面的服务器：保持无头（默认），无需 xvfb；只有需要**有头扫码**时才装 xvfb 并用 `xvfb-run -a` 启动。
+- 如果遇到登录态被踢、页面白屏或频繁风控，建议把**扫码登录和运行时都设为有头模式**（`PLAYWRIGHT_HEADLESS=false`，服务器用 `xvfb-run`），保持浏览器指纹一致。
+
+> 统一配置层会自动带上反自动化检测、防止后台标签页被降频的参数——这些此前只在部分脚本里生效，现在所有入口一致，降低某些设备上列表/火花不渲染的概率。
 
 ## 🖥 Linux 服务器部署
 
@@ -278,6 +289,8 @@ dy-spark-pro/
 ├─ src/
 │  ├─ main.ts               核心逻辑：登录态、会话抓取、续火发送、存库、推送
 │  ├─ config.ts             共享配置加载：宽松 JSON、accounts.json、账号简写
+│  ├─ browser.ts            统一浏览器启动配置：多通道/无头自适应/反自动化参数
+│  ├─ cookie-format.ts      Cookie 规范化：扫码导出与本地导入共用
 │  └─ types/                类型定义
 ├─ scripts/
 │  ├─ setup.ts              交互式配置向导

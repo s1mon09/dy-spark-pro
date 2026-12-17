@@ -19,6 +19,7 @@ import 'dayjs/locale/zh-cn'
 import utc from 'dayjs/plugin/utc'
 import timezone from 'dayjs/plugin/timezone'
 import { loadAccountsConfig, parseJsonFlexible, parseNameList } from './config'
+import { browserConfigFromEnv, toLaunchOptions } from './browser'
 import type { DouyinCookie, SameSite } from './types/douyin-cookie'
 import type { Yiyan } from './types/yiyan'
 
@@ -120,8 +121,8 @@ interface DouyinAccount {
  * 启动本机 Chrome 浏览器并携带 Cookie 访问抖音聊天页。
  */
 async function main(): Promise<void> {
-  const browserPath = resolveBrowserPath()
-  const headless = resolveHeadless()
+  // 浏览器启动策略统一由 browser.ts 提供（通道/无头/反自动化参数/窗口尺寸）。
+  const launchOptions = toLaunchOptions(browserConfigFromEnv())
   const autoClose = resolveAutoClose()
   const includeYiyanSource = resolveYiyanIncludeSource()
   const globalMessageTemplate = resolveSparkMessageTemplate()
@@ -153,20 +154,6 @@ async function main(): Promise<void> {
   }
   const yiyans = await resolveYiyans()
   const globalProfileDir = resolveProfileDir()
-  // 抖音风控会识别 navigator.webdriver 并冻结页面主线程；headless_shell 里新版站点
-  // 也会整站卡死，因此改用完整版 Chromium 的新 headless 模式并关闭自动化标记。
-  const launchOptions = {
-    headless,
-    ...(browserPath ? { executablePath: browserPath } : { channel: 'chromium' as const }),
-    args: [
-      '--disable-blink-features=AutomationControlled',
-      // 新 headless 下窗口被判定遮挡时 rAF/定时器会被降频，抖音的列表与火花徽标因此不渲染。
-      '--disable-renderer-backgrounding',
-      '--disable-backgrounding-occluded-windows',
-      '--disable-background-timer-throttling',
-      '--window-size=1280,800',
-    ],
-  }
   const failures: Error[] = []
   let current: { browser?: Browser; context?: BrowserContext } = {}
 
@@ -933,16 +920,6 @@ async function waitMessageSent(editorInput: Locator, accountName: string, target
 /**
  * 解析 Playwright 可选的浏览器启动路径。
  */
-function resolveBrowserPath(): string | undefined {
-  const browserPathFromEnv = process.env.PLAYWRIGHT_BROWSER_PATH?.trim()
-
-  if (browserPathFromEnv) {
-    return browserPathFromEnv
-  }
-
-  return undefined
-}
-
 /**
  * 解析持久化浏览器配置目录；设置后复用扫码登录保存的登录态，而不是注入 Cookie。
  */
@@ -950,27 +927,6 @@ function resolveProfileDir(): string | undefined {
   const profileDir = process.env.DOUYIN_PROFILE_DIR?.trim()
 
   return profileDir || undefined
-}
-
-/**
- * 解析 Playwright 是否使用无头模式。
- */
-function resolveHeadless(): boolean {
-  const headless = process.env.PLAYWRIGHT_HEADLESS?.trim().toLowerCase()
-
-  if (!headless) {
-    return true
-  }
-
-  if (headless === 'true') {
-    return true
-  }
-
-  if (headless === 'false') {
-    return false
-  }
-
-  throw new Error('PLAYWRIGHT_HEADLESS 只能配置为 true 或 false')
 }
 
 /**

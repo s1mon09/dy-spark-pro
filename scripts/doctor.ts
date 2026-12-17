@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { loadAccountsConfig } from '../src/config'
+import { resolveBrowserChannel, resolveHeadlessMode } from '../src/browser'
 
 type Level = 'ok' | 'warn' | 'fail'
 
@@ -38,15 +39,16 @@ if (existsSync('node_modules/playwright')) {
 }
 
 const browserPath = process.env.PLAYWRIGHT_BROWSER_PATH?.trim()
+const browserChannel = resolveBrowserChannel(process.env.PLAYWRIGHT_BROWSER)
 try {
   const executable = browserPath || chromium.executablePath()
   if (executable && existsSync(executable)) {
-    report('ok', `浏览器可用：${executable}`)
+    report('ok', `浏览器可用：${executable}（通道 ${browserChannel}）`)
   } else {
     report(
       'fail',
       '未找到 Chromium 浏览器',
-      '请执行：bunx playwright install chromium（或配置 PLAYWRIGHT_BROWSER_PATH）',
+      `请执行：bunx playwright install ${browserChannel === 'chromium' ? 'chromium' : 'chrome'}（或配置 PLAYWRIGHT_BROWSER_PATH）`,
     )
   }
 } catch {
@@ -68,7 +70,11 @@ if (!existsSync('.env')) {
   report('ok', '.env 已存在')
 }
 
-const headless = process.env.PLAYWRIGHT_HEADLESS?.trim().toLowerCase() !== 'false'
+// 复用共享判定：true/未设置→无头；false→有头；auto→有 DISPLAY 才有头。
+const headless = resolveHeadlessMode(process.env.PLAYWRIGHT_HEADLESS, {
+  DISPLAY: process.env.DISPLAY,
+  platform: process.platform,
+})
 if (process.platform === 'linux' && !process.env.DISPLAY) {
   let hasXvfb = false
   try {

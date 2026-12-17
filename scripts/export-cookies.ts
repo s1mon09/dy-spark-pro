@@ -6,6 +6,7 @@ import { chromium } from 'playwright'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveDefaultAccountName } from '../src/config'
+import { browserConfigFromEnv, toLaunchOptions } from '../src/browser'
 
 const accountName = process.argv[2]?.trim() || resolveDefaultAccountName()
 const ownProfile = `.profile-${accountName}`
@@ -13,11 +14,7 @@ const profileDir =
   process.env.DOUYIN_PROFILE_DIR ||
   (existsSync(ownProfile) ? ownProfile : existsSync('.profile') ? '.profile' : ownProfile)
 
-const ctx = await chromium.launchPersistentContext(profileDir, {
-  headless: true,
-  channel: 'chromium' as const,
-  args: ['--disable-blink-features=AutomationControlled', '--window-size=1280,800'],
-})
+const ctx = await chromium.launchPersistentContext(profileDir, toLaunchOptions(browserConfigFromEnv()))
 
 try {
   const cookies = await ctx.cookies(['https://www.douyin.com', 'https://douyin.com'])
