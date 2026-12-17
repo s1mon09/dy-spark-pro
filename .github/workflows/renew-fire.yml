@@ -1,0 +1,46 @@
+name: 🚀 每日续火
+
+on:
+  workflow_dispatch:
+  schedule:
+    # GitHub Actions 使用 UTC 时间；UTC 16:00 = 北京时间 00:00（定时任务可能延迟几分钟到几小时）
+    - cron: "0 16 * * *"
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    container:
+      image: mcr.microsoft.com/playwright:v1.61.0-jammy
+    timeout-minutes: 30
+
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: 安装依赖
+        run: bun install --production --ignore-scripts
+
+      - name: 执行续火
+        env:
+          DOUYIN_ACCOUNTS: ${{ secrets.DOUYIN_ACCOUNTS }}
+          DOUYIN_COOKIE: ${{ secrets.DOUYIN_COOKIE }}
+          DOUYIN_TARGET_NAMES: ${{ secrets.DOUYIN_TARGET_NAMES }}
+          DOUYIN_TARGET_MODE: ${{ secrets.DOUYIN_TARGET_MODE }}
+          YIYAN_INCLUDE_SOURCE: ${{ secrets.YIYAN_INCLUDE_SOURCE }}
+          SPARK_MESSAGE_TEMPLATE: ${{ secrets.SPARK_MESSAGE_TEMPLATE }}
+          BARK_PUSH_URL: ${{ secrets.BARK_PUSH_URL }}
+        run: bun src/main.ts
+
+      - name: 上传失败截图
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-screenshots
+          path: artifacts/
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,0 +1,287 @@
+# 🔥 Douyin Auto Spark
+
+> 抖音自动续火工具 · Playwright + TypeScript · 扫码登录 · 多账号 · 支持服务器定时与 GitHub Actions
+
+自动给抖音好友发送每日"续火花"消息。打开创作者中心私信页，自动识别带火花标记的会话，逐个发送消息，并把每天的火花天数记录下来。
+
+本项目基于 [bling-yshs/douyin-auto-spark](https://github.com/bling-yshs/douyin-auto-spark) 修改增强，遵循 GPL-3.0 协议。
+
+## ✨ 特性
+
+- 🔐 **扫码登录**：打开二维码页面，手机抖音扫码确认即可，不用再手动导出 Cookie
+- 👥 **多账号支持**：每个账号独立浏览器配置、独立 Cookie、独立火花记录，互不串号
+- 🎯 **自动选人**：自动识别会话列表里带火花标记的好友，好友改昵称也不影响；也支持固定名单
+- 💬 **消息模板**：支持一言、火花天数、节日祝福、生日祝福等占位符
+- 📊 **火花看板**：内置网页看板，查看每个好友的火花天数和历史趋势
+- 🔔 **每日汇总推送**：可选 Bark 推送或自定义通知脚本
+- ⏰ **多种运行方式**：本地手动、Linux systemd 定时、GitHub Actions 云端
+
+## 📦 环境要求
+
+- [Bun](https://bun.sh) 1.2+（必需，项目使用 `bun:sqlite`）
+- Chromium 浏览器（Playwright 会自动下载）
+- Linux 服务器如无图形界面，需要 `xvfb`
+- 账号能正常登录 [抖音创作者中心](https://creator.douyin.com/)
+
+安装 Bun：
+
+```bash
+# Linux / macOS
+curl -fsSL https://bun.sh/install | bash
+
+# Windows（PowerShell）
+powershell -c "irm bun.sh/install.ps1 | iex"
+```
+
+## 🚀 快速开始
+
+### 1. 安装依赖
+
+```bash
+git clone https://github.com/s1mon09/dy-spark-pro.git
+cd dy-spark-pro
+bun install
+bunx playwright install chromium
+```
+
+> Linux 服务器（无图形界面）请先安装 xvfb：`apt-get install -y xvfb`
+
+### 2. 扫码登录
+
+```bash
+# 单账号（账号名可自定义，建议用英文或拼音，方便用于目录名）
+bun scripts/login-qr.ts 我的账号
+
+# Linux 服务器无图形界面时
+xvfb-run -a bun scripts/login-qr.ts 我的账号
+```
+
+运行后：
+
+- 如果本机有图形界面，会直接弹出浏览器显示二维码
+- 同时启动一个网页二维码页面（默认 `http://<本机IP>:8099/`），可以用手机浏览器打开后扫码
+- 用**抖音 App 扫一扫**，并在手机上点击**确认登录**
+
+登录成功后会提示：
+
+```
+✅ 登录成功
+   已保存 xx 条 Cookie：data/cookies/我的账号.json
+```
+
+同时生成两个文件（已加入 `.gitignore`，不会被提交）：
+
+- `.profile-我的账号/` —— 浏览器持久化配置（设备指纹）
+- `data/cookies/我的账号.json` —— 登录 Cookie，运行任务时自动读取并注入
+
+### 3. 配置账号
+
+```bash
+cp .env.example .env
+```
+
+编辑 `.env`，只需添加一行：
+
+```env
+DOUYIN_ACCOUNTS=[{"name":"我的账号","targetMode":"auto"}]
+```
+
+> `targetMode: "auto"` 会自动找出会话列表里带火花标记的好友；也可以用 `"static"` 指定固定好友名单，详见下方配置说明。
+
+### 4. 运行
+
+```bash
+bun start
+```
+
+脚本会打开创作者中心私信页，自动续火并打印每个好友的发送结果。同一天重复运行会自动跳过已发送的好友，不会打扰对方。
+
+## 📖 常用命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `bun start` | 执行一次续火 |
+| `bun scripts/login-qr.ts <账号名>` | 扫码登录 / 重新登录某个账号 |
+| `bun run verify` | 校验所有账号登录态是否有效 |
+| `bun run whoami [账号名]` | 查看某个浏览器配置当前登录的抖音账号 |
+| `bun run collect [账号名]` | 只抓取火花天数写入数据库，不发消息 |
+| `bun run dbstat` | 命令行查看火花数据库概况 |
+| `bun run board` | 启动火花看板网页（默认 http://127.0.0.1:8095/） |
+| `bun scripts/export-cookies.ts <账号名>` | 从浏览器配置手动导出 Cookie |
+| `bun scripts/test-cookie.ts data/cookies/<账号名>.json` | 用 Cookie 文件单独验证登录态 |
+
+## ⚙️ 配置说明（.env）
+
+完整带注释的示例见 [.env.example](.env.example)，这里列出最常用的几项。
+
+### 账号配置 `DOUYIN_ACCOUNTS`
+
+JSON 数组，每个元素是一个账号：
+
+| 字段 | 说明 |
+| --- | --- |
+| `name` | 必填。账号名，需与扫码登录时使用的名字一致 |
+| `targetMode` | `auto`（默认，按火花标记自动选人）或 `static`（固定名单） |
+| `targetNames` | `static` 模式必填，好友名称数组，如 `["好友A","好友B"]` |
+| `targetExclude` | `auto` 模式下排除的好友，如 `["不想续的人"]` |
+| `messageTemplate` | 该账号专属消息模板，留空用全局模板 |
+| `cookie` | Cookie 数组，扫码登录后无需填写 |
+| `cookieFile` | 自定义 Cookie 文件路径，默认 `data/cookies/<name>.json` |
+| `profileDir` | 自定义浏览器配置目录，默认 `.profile-<name>` |
+
+多账号示例：
+
+```env
+DOUYIN_ACCOUNTS=[{"name":"账号A","targetMode":"auto"},{"name":"账号B","targetMode":"static","targetNames":["好友1","好友2"]}]
+```
+
+### 消息模板 `SPARK_MESSAGE_TEMPLATE`
+
+支持以下占位符：
+
+`{{account}}` `{{friend}}` `{{yiyan}}` `{{from}}` `{{date}}` `{{time}}` `{{weekday}}` `{{streak}}` `{{festival}}` `{{greeting}}`
+
+`.env` 中换行用 `\n` 表示，例如：
+
+```env
+SPARK_MESSAGE_TEMPLATE={{friend}}，今天的火花到账啦🔥\n{{yiyan}}\n——「{{from}}」\n{{date}} {{weekday}}
+```
+
+### 每日汇总推送（可选）
+
+```env
+# 方式一：Bark（iOS）
+BARK_PUSH_URL=https://api.day.app/你的Key
+
+# 方式二：自定义通知脚本，参数为：标题 正文 级别
+BARK_NOTIFY_COMMAND=/usr/local/bin/my-notify
+
+# 关闭推送
+SPARK_DAILY_DIGEST=false
+```
+
+### 浏览器模式
+
+- `PLAYWRIGHT_HEADLESS=true`（默认）：后台运行，速度快
+- `PLAYWRIGHT_HEADLESS=false`：显示浏览器窗口，方便调试
+- 如果遇到登录态被踢、页面白屏或频繁风控，建议把**扫码登录和运行时都设为有头模式**（`PLAYWRIGHT_HEADLESS=false`，服务器用 `xvfb-run`），保持浏览器指纹一致
+
+## 🖥 Linux 服务器部署
+
+服务器无图形界面时，扫码登录和运行都需要 `xvfb-run`：
+
+```bash
+apt-get install -y xvfb
+
+# 扫码登录（终端会显示二维码页面地址）
+cd /opt/dy-spark-pro
+xvfb-run -a bun scripts/login-qr.ts 我的账号
+```
+
+登录完成后，设置 `.env` 中 `PLAYWRIGHT_HEADLESS=false`，再用一键脚本安装 systemd 定时任务：
+
+```bash
+bash deploy/install.sh
+```
+
+安装后：
+
+```bash
+systemctl list-timers douyin-auto-spark.timer   # 查看下次执行时间
+systemctl start douyin-auto-spark.service        # 立即试跑
+journalctl -u douyin-auto-spark -f               # 查看日志
+```
+
+默认每天 00:10（含最多 5 分钟随机延迟）执行一次。
+
+## ☁️ GitHub Actions 云端运行（无需服务器）
+
+如果不想在本地/服务器跑，也可以用 GitHub Actions：
+
+1. Fork 本仓库
+2. 在仓库 `Settings → Secrets and variables → Actions` 添加 Secret：`DOUYIN_ACCOUNTS`
+   - 云端无法扫码登录，需使用 Cookie 模式，把 Cookie 数组直接写进 `cookie` 字段：
+
+   ```json
+   [{"name":"我的账号","cookie":[{"domain":".douyin.com","name":"sessionid","value":"...","path":"/","secure":true,"httpOnly":true}],"targetMode":"auto"}]
+   ```
+
+   - Cookie 可从本地扫码登录后生成的 `data/cookies/我的账号.json` 复制全部内容
+3. 在 `Actions` 页面手动触发一次「🚀 每日续火」测试
+
+> 提醒：GitHub Actions 的定时任务可能延迟几分钟到几小时，且 Cookie 过期后需要手动更新 Secret。
+
+## 📁 项目结构
+
+```
+dy-spark-pro/
+├─ src/
+│  ├─ main.ts               核心逻辑：登录态、会话抓取、续火发送、存库、推送
+│  └─ types/                类型定义
+├─ scripts/
+│  ├─ login-qr.ts           扫码登录并导出 Cookie
+│  ├─ verify-accounts.ts    校验账号登录态
+│  ├─ whoami.ts             查看当前登录账号
+│  ├─ export-cookies.ts     手动导出 Cookie
+│  ├─ test-cookie.ts        用 Cookie 文件验证登录
+│  ├─ collect-spark.ts      只抓火花天数不发送
+│  ├─ dbstat.ts             查看火花数据库
+│  └─ spark-board.ts        火花天数网页看板
+├─ deploy/
+│  ├─ install.sh            systemd 定时任务安装脚本
+│  ├─ douyin-auto-spark.service
+│  └─ douyin-auto-spark.timer
+├─ assets/yiyan.json        一言数据
+├─ .env.example             配置示例
+└─ .github/workflows/       GitHub Actions 工作流
+```
+
+运行后会在项目目录下生成（均已在 `.gitignore` 中）：
+
+- `data/cookies/`：账号 Cookie
+- `data/spark.db`：火花天数历史数据库
+- `data/runs.jsonl`：每次运行记录
+- `.state/`：当天发送状态（用于防重复发送）
+- `.profile-<账号名>/`：浏览器持久化配置
+- `artifacts/`：失败时自动截图
+
+## ❓ 常见问题
+
+**扫码后一直提示没登录？**
+登录 Cookie 是 httpOnly，脚本不会通过页面 JS 判断，而是读取浏览器 Cookie 存储。请确认在手机上点了"确认登录"，并等待页面提示"✅ 登录成功"。
+
+**二维码扫不了 / 看不清？**
+脚本会单独截取二维码元素放大显示。请刷新 `http://<本机IP>:8099/` 获取最新二维码。二维码约 25 秒失效，会自动刷新。
+
+**提示"聊天页未渲染"或一直白屏？**
+常见原因：抖音风控限流、浏览器配置目录锁文件残留、headless 指纹不一致。建议：
+1. 不要短时间内反复运行，等一两个小时再试
+2. 删除 `.profile-<账号名>/SingletonLock` 等锁文件（关闭所有 chrome 后）
+3. 使用有头模式（`PLAYWRIGHT_HEADLESS=false`）
+
+**登录状态过一两周就失效？**
+抖音的登录态有时效，失效后重新执行一次扫码登录即可：`bun scripts/login-qr.ts 账号名`。
+
+**好友改昵称后找不到人？**
+`auto` 模式按会话列表里的火花标记选人，不受改名影响。`static` 模式建议在抖音里给好友设置备注名，并把备注名填进 `targetNames`。
+
+**同一天可以重复运行吗？**
+可以。已发送的好友会被记录并跳过，不会重复发消息。需要重发时删除 `.state/` 下对应账号的记录即可。
+
+**Linux 上运行提示没有 DISPLAY？**
+使用 `xvfb-run -a bun scripts/login-qr.ts ...` 和 `xvfb-run -a bun start`，或把 `PLAYWRIGHT_HEADLESS` 设为 `true`。
+
+## ⚠️ 免责声明
+
+- 本项目仅供学习与个人自动化使用，请遵守抖音用户协议及相关法律法规
+- 自动化操作存在账号风控风险，请合理设置发送频率与好友名单，不要用于骚扰他人
+- 项目作者不对因使用本工具产生的任何账号限制或损失负责
+
+## 📄 协议
+
+[GPL-3.0-only](LICENSE)
+
+## 🙏 致谢
+
+- 原项目：[bling-yshs/douyin-auto-spark](https://github.com/bling-yshs/douyin-auto-spark)
+- 一言数据：[hitokoto](https://hitokoto.cn/)

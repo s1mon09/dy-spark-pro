@@ -1,0 +1,31 @@
+{
+  "name": "dy-spark-pro",
+  "version": "1.0.0",
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "start": "bun src/main.ts",
+    "login": "bun scripts/login-qr.ts",
+    "verify": "bun scripts/verify-accounts.ts",
+    "whoami": "bun scripts/whoami.ts",
+    "board": "bun scripts/spark-board.ts",
+    "collect": "bun scripts/collect-spark.ts",
+    "dbstat": "bun scripts/dbstat.ts",
+    "check": "bun run type-check && bun run lint:check",
+    "type-check": "tsc --noEmit",
+    "lint:check": "oxlint",
+    "format:check": "oxfmt --check",
+    "fix": "oxlint --fix && oxfmt"
+  },
+  "dependencies": {
+    "dayjs": "1.11.21",
+    "dotenv": "17.4.2",
+    "playwright": "1.61.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.3",
+    "@types/bun": "latest",
+    "oxfmt": "0.59.0",
+    "oxlint": "1.74.0",
+    "typescript": "7.0.2"
+  }
+}

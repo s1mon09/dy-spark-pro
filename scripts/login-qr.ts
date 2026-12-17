@@ -1,0 +1,284 @@
+// 扫码登录抖音：打开创作者中心登录页，手机扫码确认后自动保存登录态并导出 Cookie。
+//
+// 用法：
+//   bun scripts/login-qr.ts [账号名] [二维码页面端口]
+//   例：bun scripts/login-qr.ts 我的账号
+//
+// 产出：
+//   .profile-<账号名>/             浏览器持久化配置（设备指纹）
+//   data/cookies/<账号名>.json     登录 Cookie，src/main.ts 启动时自动读取并注入
+import { chromium } from 'playwright'
+import { createServer, type Server } from 'node:http'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+const accountName = process.argv[2]?.trim() || '默认账号'
+const port = Number(process.argv[3] ?? process.env.QR_PORT ?? 8099)
+const profileDir = `.profile-${accountName}`
+const cookieFile = join('data', 'cookies', `${accountName}.json`)
+const qrFile = join('data', 'qr', 'qr.png')
+
+mkdirSync(join('data', 'cookies'), { recursive: true })
+mkdirSync(join('data', 'qr'), { recursive: true })
+
+console.log(`账号：${accountName}`)
+console.log(`浏览器配置：${profileDir}`)
+console.log(`Cookie 保存位置：${cookieFile}\n`)
+
+if (!process.env.DISPLAY && process.platform === 'linux') {
+  console.log('提示：Linux 服务器没有图形界面时，请改用 xvfb-run 启动：')
+  console.log(`  xvfb-run -a bun scripts/login-qr.ts "${accountName}"\n`)
+}
+
+const pageHtml = `<!doctype html>
+<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2">
+<title>抖音扫码登录</title></head>
+<body style="margin:0;background:#fff;font-family:-apple-system,'PingFang SC',sans-serif;text-align:center">
+<div style="padding:12px 0;font-size:18px;color:#111">用抖音 App 扫一扫</div>
+<img id="qr" src="/qr.png" style="width:340px;max-width:92vw;image-rendering:pixelated;border:1px solid #ddd">
+<div style="padding:10px;font-size:13px;color:#888">二维码每 25 秒自动刷新，请在手机上确认登录</div>
+</body></html>`
+
+let qrServer: Server | undefined
+if (port > 0) {
+  qrServer = createServer((req, res) => {
+    const pathname = (req.url ?? '/').split('?')[0]
+    if (pathname === '/qr.png') {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store' })
+      try {
+        res.end(readFileSync(qrFile))
+      } catch {
+        res.end()
+      }
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(pageHtml)
+  })
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      qrServer!.once('error', reject)
+      qrServer!.listen(port, '0.0.0.0', () => resolve())
+    })
+    console.log(`手机扫码页面已启动：http://<本机IP>:${port}/\n`)
+  } catch (error) {
+    console.warn(`二维码页面启动失败（端口 ${port} 可能已被占用）：${(error as Error).message}\n`)
+    qrServer = undefined
+  }
+}
+
+const ctx = await chromium.launchPersistentContext(profileDir, {
+  headless: false,
+  channel: 'chromium' as const,
+  viewport: { width: 1280, height: 900 },
+  deviceScaleFactor: 3,
+  args: ['--disable-blink-features=AutomationControlled', '--window-size=1280,900'],
+})
+const page = ctx.pages()[0] || (await ctx.newPage())
+
+const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+  Promise.race([promise.catch(() => fallback), new Promise<T>((r) => setTimeout(() => r(fallback), ms))])
+
+const clickLogin = () =>
+  withTimeout(
+    page.evaluate(() => {
+      const els = Array.from(document.querySelectorAll('button,div,span,a'))
+      const target = els.find((el) => /^(登录|登录抖音|立即登录)$/.test((el.textContent || '').trim()))
+      if (target) {
+        ;(target as HTMLElement).click()
+        return true
+      }
+      return false
+    }),
+    5000,
+    false,
+  )
+
+/** 定位二维码元素（canvas / class 含 qr 优先），用页面级 clip 截取高清图。 */
+async function captureQr(): Promise<string> {
+  const cand = await withTimeout(
+    page.evaluate(() => {
+      const all = Array.from(
+        document.querySelectorAll('canvas, img, [class*="qr"], [class*="Qr"], [class*="QR"]'),
+      )
+      let best: { x: number; y: number; w: number; h: number; desc: string } | null = null
+      let bestScore = -99
+
+      for (const el of all) {
+        const rect = (el as HTMLElement).getBoundingClientRect()
+        if (rect.width < 80 || rect.width > 420 || rect.top < 0 || rect.left < 0) continue
+        if (Math.abs(rect.width - rect.height) > Math.max(8, rect.width * 0.12)) continue
+
+        const cls = (el.getAttribute('class') || '').toLowerCase()
+        const src = ((el as HTMLImageElement).src || '').slice(0, 40)
+        let score = 0
+        if (el.tagName.toLowerCase() === 'canvas') score += 6
+        if (/qr/.test(cls)) score += 6
+        if (/base64|data:image/.test(src)) score += 3
+        if (/head|logo|avatar|cover|ball|decor|banner|bg/i.test(cls)) score -= 8
+
+        if (score > bestScore) {
+          bestScore = score
+          best = {
+            x: rect.left,
+            y: rect.top,
+            w: rect.width,
+            h: rect.height,
+            desc: `${el.tagName.toLowerCase()}|${cls.slice(0, 20)}|${Math.round(rect.width)}`,
+          }
+        }
+      }
+      return best
+    }),
+    8000,
+    null,
+  )
+
+  if (cand && cand.w >= 80) {
+    await withTimeout(
+      page.screenshot({
+        path: qrFile,
+        clip: { x: Math.max(0, cand.x), y: Math.max(0, cand.y), width: cand.w, height: cand.h },
+      }),
+      10000,
+      undefined,
+    )
+    return `裁剪 ${Math.round(cand.w)}px ${cand.desc}`
+  }
+
+  await withTimeout(page.screenshot({ path: qrFile }), 10000, undefined)
+  return '整页'
+}
+
+console.log('正在打开抖音登录页…')
+await page
+  .goto('https://creator.douyin.com/', { waitUntil: 'domcontentloaded', timeout: 120000 })
+  .catch(() => {})
+await page.waitForTimeout(9000)
+
+for (let k = 0; k < 3; k += 1) {
+  if (await clickLogin()) {
+    break
+  }
+  await page.waitForTimeout(3000)
+}
+await page.waitForTimeout(7000)
+
+let logged = false
+let lastCheck = 0
+
+for (let i = 0; i < 900; i += 1) {
+  await captureQr()
+
+  // 登录 Cookie 是 httpOnly，document.cookie 读不到，必须从浏览器 Cookie 存储里检查。
+  const isLogged = await withTimeout(
+    ctx.cookies().then((cookies) => cookies.some((c) => c.name === 'sessionid' && c.value)),
+    6000,
+    false,
+  )
+  if (isLogged) {
+    logged = true
+    break
+  }
+
+  if (Date.now() - lastCheck > 20000) {
+    const text = await withTimeout(
+      page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 200)),
+      4000,
+      '',
+    )
+
+    if (/已失效|已过期|点击刷新|重新获取/.test(text)) {
+      const refreshed = await withTimeout(
+        page.evaluate(() => {
+          const els = Array.from(document.querySelectorAll('button,div,span,a,p'))
+          const target = els.find((el) =>
+            /^(刷新|点击刷新|刷新二维码|重新获取)$/.test((el.textContent || '').trim()),
+          )
+          if (target) {
+            ;(target as HTMLElement).click()
+            return true
+          }
+          return false
+        }),
+        4000,
+        false,
+      )
+
+      if (!refreshed) {
+        await page
+          .goto('https://creator.douyin.com/', { waitUntil: 'domcontentloaded', timeout: 90000 })
+          .catch(() => {})
+        await page.waitForTimeout(6000)
+        await clickLogin()
+        await page.waitForTimeout(6000)
+      }
+    }
+    lastCheck = Date.now()
+  }
+
+  await page.waitForTimeout(2500)
+}
+
+if (logged) {
+  // 抖音登录 Cookie 是 session cookie，不随 profile 持久化，登录成功立即导出。
+  const cookies = await ctx.cookies()
+  const exported = cookies.map((c) => ({
+    domain: c.domain,
+    expirationDate: c.expires && c.expires > 0 ? c.expires : undefined,
+    hostOnly: !c.domain.startsWith('.'),
+    httpOnly: c.httpOnly,
+    name: c.name,
+    path: c.path,
+    sameSite:
+      c.sameSite === 'None'
+        ? 'no_restriction'
+        : c.sameSite === 'Lax'
+          ? 'lax'
+          : c.sameSite === 'Strict'
+            ? 'strict'
+            : 'unspecified',
+    secure: c.secure,
+    session: !c.expires || c.expires <= 0,
+    storeId: null,
+    value: c.value,
+  }))
+
+  writeFileSync(cookieFile, JSON.stringify(exported, null, 2), { encoding: 'utf8', mode: 0o600 })
+
+  console.log('\n✅ 登录成功')
+  console.log(`   已保存 ${exported.length} 条 Cookie：${cookieFile}`)
+  console.log('\n下一步：')
+  console.log(`   1. 在 .env 中配置账号，例如：`)
+  console.log(
+    `      DOUYIN_ACCOUNTS=[{"name":"${accountName}","targetMode":"auto"}]`,
+  )
+  console.log('   2. 运行 bun start 开始续火')
+  console.log('   3. 可用 bun run whoami 确认当前登录的账号')
+
+  // 额外校验一次创作中心私信页是否可打开，方便排查设备信任问题。
+  await page
+    .goto('https://creator.douyin.com/creator-micro/data/following/chat', {
+      waitUntil: 'domcontentloaded',
+      timeout: 120000,
+    })
+    .catch(() => {})
+  await page.waitForTimeout(15000)
+  const check = await withTimeout(
+    page.evaluate(() => ({
+      title: document.title,
+      rows: document.querySelectorAll('.conversationConversationItemwrapper').length,
+    })),
+    10000,
+    { title: '', rows: 0 },
+  )
+  console.log(`\n创作者中心私信页自检：标题「${check.title}」，会话列表 ${check.rows} 条`)
+} else {
+  console.log('\n⏱ 等待扫码超时，请重新运行命令获取新的二维码')
+  process.exitCode = 1
+}
+
+await ctx.close().catch(() => {})
+qrServer?.close()
+console.log('\n结束')

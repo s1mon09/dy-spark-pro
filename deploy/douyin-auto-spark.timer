@@ -1,0 +1,10 @@
+[Unit]
+Description=每天 00:10 执行抖音自动续火
+
+[Timer]
+OnCalendar=*-*-* 00:10:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

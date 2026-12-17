@@ -1,0 +1,15 @@
+[Unit]
+Description=Douyin Auto Spark 每日续火
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/dy-spark-pro
+Environment=PLAYWRIGHT_HEADLESS=false
+ExecStart=/usr/local/bin/bun src/main.ts
+TimeoutStartSec=1800
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
