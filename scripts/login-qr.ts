@@ -13,20 +13,29 @@ import { createServer, type Server } from 'node:http'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
+import { loadAccountsConfig } from '../src/config'
 
 function resolveAccountName(): string {
   const fromArg = process.argv[2]?.trim()
   if (fromArg) return fromArg
 
-  const raw = process.env.DOUYIN_ACCOUNTS?.trim()
-  if (raw) {
-    try {
-      const accounts = JSON.parse(raw) as Array<{ name?: string }>
-      const first = accounts.find((a) => typeof a?.name === 'string' && a.name.trim())?.name?.trim()
-      if (first) return first
-    } catch {
-      // .env 配置有误时忽略，使用默认账号名，由 doctor 命令负责详细提示
+  try {
+    const loaded = loadAccountsConfig()
+    const names = (loaded?.accounts ?? [])
+      .map((account) => (typeof account.name === 'string' ? account.name.trim() : ''))
+      .filter(Boolean)
+    if (names.length > 0) {
+      const first = names[0]!
+      if (names.length > 1) {
+        console.log(`未指定账号名，使用第一个账号「${first}」`)
+        console.log(
+          `如需登录其他账号：bun scripts/login-qr.ts "账号名"（已配置：${names.join('、')}）\n`,
+        )
+      }
+      return first
     }
+  } catch {
+    // 配置写错时忽略，回退默认账号名；由 bun run doctor / bun run config 给出详细提示
   }
 
   return '默认账号'
@@ -330,10 +339,15 @@ if (logged) {
   console.log('\n✅ 登录成功')
   console.log(`   已保存 ${exported.length} 条 Cookie：${cookieFile}`)
   console.log('\n下一步：')
-  console.log('   1. 在 .env 中配置账号，例如：')
-  console.log(`      DOUYIN_ACCOUNTS=[{"name":"${accountName}","targetMode":"auto"}]`)
-  console.log('   2. 运行 bun start 开始续火')
-  console.log('   3. 可用 bun run verify 检查账号登录态')
+  console.log(
+    '   1. 如果还没配置账号，把账号名加入 accounts.json（或 .env 的 DOUYIN_ACCOUNTS），例如：',
+  )
+  console.log(`      ["${accountName}"]`)
+  console.log(
+    '      （只写账号名默认自动续火；完整字段示例见 accounts.example.json，或运行 bun run setup）',
+  )
+  console.log('   2. 运行 bun run doctor 检查环境与登录态')
+  console.log('   3. 运行 bun start 开始续火')
 
   // 额外校验一次创作中心私信页是否可打开，方便排查设备信任问题。
   await page

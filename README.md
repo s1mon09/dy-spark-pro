@@ -9,6 +9,7 @@
 ## ✨ 特性
 
 - 🔐 **扫码登录**：打开二维码页面，手机抖音扫码确认即可，不用再手动导出 Cookie；自动识别 `.env` 账号名、自动打印局域网扫码地址、Ctrl+C 随时取消
+- ⚙️ **轻松配置**：`bun run setup` 交互式向导，或直接编辑 `accounts.json`；支持注释、结尾逗号、只写账号名默认自动模式，也可在 `.env` 用逗号简写账号名
 - 🩺 **环境体检**：`bun run doctor` 一键检查依赖、浏览器、配置与账号登录态，并给出下一步操作建议
 - 👥 **多账号支持**：每个账号独立浏览器配置、独立 Cookie、独立火花记录，互不串号
 - 🎯 **自动选人**：自动识别会话列表里带火花标记的好友，好友改昵称也不影响；也支持固定名单
@@ -47,11 +48,28 @@ bunx playwright install chromium
 
 > Linux 服务器（无图形界面）请先安装 xvfb：`apt-get install -y xvfb`
 
-### 2. 扫码登录
+### 2. 一键配置（推荐）
 
 ```bash
-# 单账号（账号名可自定义，建议用英文或拼音，方便用于目录名）
-# 省略账号名时，会自动使用 .env 中 DOUYIN_ACCOUNTS 的第一个账号名
+bun run setup
+```
+
+向导会依次询问账号名（可多个）、续火模式、好友名单或排除名单、消息模板、Bark 推送、是否无头运行，自动生成 `accounts.json` 并更新 `.env`，最后可以直接扫码登录。已有配置会作为默认值，重复运行即可修改。
+
+如果不想用向导，也可以手动复制示例文件后编辑：
+
+```bash
+cp accounts.example.json accounts.json
+```
+
+> `accounts.json` 已加入 `.gitignore`。详细字段和 `.env` 写法见下方「配置说明」。
+
+### 3. 扫码登录
+
+如果向导里没有登录，或之后需要重新登录：
+
+```bash
+# 账号名可省略：会自动使用配置里的第一个账号名
 bun scripts/login-qr.ts 我的账号
 
 # Linux 服务器无图形界面时
@@ -84,27 +102,13 @@ bun scripts/login-qr.ts 我的账号 8100
 - `.profile-我的账号/` —— 浏览器持久化配置（设备指纹）
 - `data/cookies/我的账号.json` —— 登录 Cookie，运行任务时自动读取并注入
 
-### 3. 配置账号
-
-```bash
-cp .env.example .env
-```
-
-编辑 `.env`，只需添加一行：
-
-```env
-DOUYIN_ACCOUNTS=[{"name":"我的账号","targetMode":"auto"}]
-```
-
-> `targetMode: "auto"` 会自动找出会话列表里带火花标记的好友；也可以用 `"static"` 指定固定好友名单，详见下方配置说明。
-
 ### 4. 环境体检（推荐）
 
 ```bash
 bun run doctor
 ```
 
-检查 Bun 版本、依赖、Chromium、`.env` 配置和每个账号的登录态，逐项给出 ✅ / ⚠️ / ❌ 和修复建议。所有 ❌ 项处理完再运行续火。
+检查 Bun 版本、依赖、Chromium、配置来源和每个账号的登录态，逐项给出 ✅ / ⚠️ / ❌ 和修复建议。想确认当前生效的配置（例如哪份配置生效、账号模式、推送是否配置）可以运行 `bun run config`。
 
 ### 5. 运行
 
@@ -119,40 +123,77 @@ bun start
 | 命令 | 作用 |
 | --- | --- |
 | `bun start` | 执行一次续火 |
+| `bun run setup` | 交互式配置向导：生成 `accounts.json` 并更新 `.env` |
+| `bun run config` | 查看当前生效的配置与配置来源（不显示 Cookie 内容） |
 | `bun run doctor` | 一键体检：环境、配置与账号登录态 |
-| `bun scripts/login-qr.ts <账号名>` | 扫码登录 / 重新登录某个账号（账号名可省略） |
+| `bun scripts/login-qr.ts [账号名]` | 扫码登录 / 重新登录某个账号（账号名可省略） |
 | `bun run verify` | 校验所有账号登录态是否有效（事件驱动等待，就绪即返回） |
 | `bun run whoami [账号名]` | 查看某个浏览器配置当前登录的抖音账号 |
 | `bun run collect [账号名]` | 只抓取火花天数写入数据库，不发消息 |
 | `bun run dbstat` | 命令行查看火花数据库概况 |
 | `bun run board` | 启动火花看板网页（默认 http://127.0.0.1:8095/） |
-| `bun scripts/export-cookies.ts <账号名>` | 从浏览器配置手动导出 Cookie |
-| `bun scripts/test-cookie.ts data/cookies/<账号名>.json` | 用 Cookie 文件单独验证登录态 |
+| `bun scripts/export-cookies.ts [账号名]` | 从浏览器配置手动导出 Cookie |
+| `bun scripts/test-cookie.ts [Cookie文件路径]` | 用 Cookie 文件单独验证登录态 |
 
-## ⚙️ 配置说明（.env）
+## ⚙️ 配置说明
 
-完整带注释的示例见 [.env.example](.env.example)，这里列出最常用的几项。
+配置来源优先级：**环境变量 `DOUYIN_ACCOUNTS` > `DOUYIN_ACCOUNTS_FILE` 指定的文件 > 项目根目录 `accounts.json` > 旧版单账号配置**。不确定哪份配置在生效时，运行 `bun run config` 查看。
 
-### 账号配置 `DOUYIN_ACCOUNTS`
+### 方式一：`accounts.json`（推荐）
 
-JSON 数组，每个元素是一个账号：
+复制 [accounts.example.json](accounts.example.json) 为 `accounts.json` 后编辑，或直接运行 `bun run setup` 自动生成：
+
+```json
+[
+  "我的账号",
+  {
+    "name": "小号",
+    "targetMode": "static",
+    "targetNames": "好友1,好友2",
+    "targetExclude": ["不想续的人"]
+  }
+]
+```
+
+支持以下省心写法：
+
+- 只写账号名字符串时默认 `targetMode: "auto"`，例如 `["账号A", "账号B"]`
+- 支持 `//`、`/* */` 注释和结尾多余的逗号（JSONC 风格）
+- 单个账号可以省略外层数组，直接写 `{ "name": "我的账号" }`
+- `targetNames` / `targetExclude` 既支持数组，也支持逗号分隔字符串，如 `"好友A,好友B"`
+
+也可以设置 `DOUYIN_ACCOUNTS_FILE=my-accounts.json` 使用其他文件名。
+
+### 方式二：`.env` 中的 `DOUYIN_ACCOUNTS`
+
+适合 GitHub Actions 等只能配置环境变量的场景，同样支持注释、结尾逗号和上述简写：
+
+```env
+# 最简单：只写账号名，多个用逗号分隔（默认 auto 自动续火）
+DOUYIN_ACCOUNTS=账号A,账号B
+
+# 或完整 JSON（字段见下表）
+DOUYIN_ACCOUNTS=[{"name":"账号A","targetMode":"auto","targetExclude":["不想续的人"]},{"name":"账号B","targetMode":"static","targetNames":"好友1,好友2"}]
+```
+
+> 如果同时存在 `.env` 的 `DOUYIN_ACCOUNTS` 和 `accounts.json`，环境变量优先；`bun run setup` 在迁移配置时会自动注释掉 `.env` 里旧的 `DOUYIN_ACCOUNTS` 行。
+
+每个账号支持的字段：
 
 | 字段 | 说明 |
 | --- | --- |
 | `name` | 必填。账号名，需与扫码登录时使用的名字一致 |
 | `targetMode` | `auto`（默认，按火花标记自动选人）或 `static`（固定名单） |
-| `targetNames` | `static` 模式必填，好友名称数组，如 `["好友A","好友B"]` |
-| `targetExclude` | `auto` 模式下排除的好友，如 `["不想续的人"]` |
+| `targetNames` | `static` 模式必填，好友名单，支持数组或逗号分隔字符串 |
+| `targetExclude` | `auto` 模式下排除的好友，支持数组或逗号分隔字符串 |
 | `messageTemplate` | 该账号专属消息模板，留空用全局模板 |
 | `cookie` | Cookie 数组，扫码登录后无需填写 |
 | `cookieFile` | 自定义 Cookie 文件路径，默认 `data/cookies/<name>.json` |
 | `profileDir` | 自定义浏览器配置目录，默认 `.profile-<name>` |
 
-多账号示例（每个账号可单独设置 `targetMode` / `targetExclude` / `targetNames` / 消息模板）：
+### 其他设置（`.env`）
 
-```env
-DOUYIN_ACCOUNTS=[{"name":"账号A","targetMode":"auto","targetExclude":["不想续的人"]},{"name":"账号B","targetMode":"static","targetNames":["好友1","好友2"]}]
-```
+完整带注释的示例见 [.env.example](.env.example)，常用配置说明如下。
 
 ### 消息模板 `SPARK_MESSAGE_TEMPLATE`
 
@@ -236,8 +277,11 @@ journalctl -u douyin-auto-spark -f               # 查看日志
 dy-spark-pro/
 ├─ src/
 │  ├─ main.ts               核心逻辑：登录态、会话抓取、续火发送、存库、推送
+│  ├─ config.ts             共享配置加载：宽松 JSON、accounts.json、账号简写
 │  └─ types/                类型定义
 ├─ scripts/
+│  ├─ setup.ts              交互式配置向导
+│  ├─ show-config.ts        查看当前生效配置
 │  ├─ login-qr.ts           扫码登录并导出 Cookie
 │  ├─ doctor.ts             一键体检环境、配置与登录态
 │  ├─ verify-accounts.ts    校验账号登录态
@@ -252,12 +296,14 @@ dy-spark-pro/
 │  ├─ douyin-auto-spark.service
 │  └─ douyin-auto-spark.timer
 ├─ assets/yiyan.json        一言数据
-├─ .env.example             配置示例
+├─ accounts.example.json    账号配置示例（复制为 accounts.json 使用）
+├─ .env.example             环境变量配置示例
 └─ .github/workflows/       GitHub Actions 工作流
 ```
 
 运行后会在项目目录下生成（均已在 `.gitignore` 中）：
 
+- `accounts.json`：本地账号配置（由向导生成或手动复制）
 - `data/cookies/`：账号 Cookie
 - `data/spark.db`：火花天数历史数据库
 - `data/runs.jsonl`：每次运行记录
@@ -268,7 +314,10 @@ dy-spark-pro/
 ## ❓ 常见问题
 
 **不知道哪一步没配好？**
-先运行 `bun run doctor`，它会逐项检查并告诉你具体该执行什么命令。
+先运行 `bun run doctor`，它会逐项检查并告诉你具体该执行什么命令。想看当前实际生效的配置，运行 `bun run config`。
+
+**改完配置没生效？**
+运行 `bun run config` 查看「账号配置来源」：如果显示 `DOUYIN_ACCOUNTS`，说明环境变量或 `.env` 里的旧配置优先于 `accounts.json`。可以用 `bun run setup` 重新生成，它会自动注释掉 `.env` 里旧的 `DOUYIN_ACCOUNTS` 行。
 
 **扫码后一直提示没登录？**
 登录 Cookie 是 httpOnly，脚本不会通过页面 JS 判断，而是读取浏览器 Cookie 存储。请确认在手机上点了"确认登录"，并等待页面提示"✅ 登录成功"。

@@ -1,10 +1,12 @@
 // 用 Cookie 文件在干净浏览器里验证登录态是否有效。
 // 用法：bun scripts/test-cookie.ts [Cookie文件路径]
+import 'dotenv/config'
 import { chromium } from 'playwright'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { resolveDefaultAccountName } from '../src/config'
 
-const file = process.argv[2] || join('data', 'cookies', '默认账号.json')
+const file = process.argv[2] || join('data', 'cookies', `${resolveDefaultAccountName()}.json`)
 const rawCookies = JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, any>>
 
 // 兼容 Cookie-Editor 导出格式与扫码登录导出的格式

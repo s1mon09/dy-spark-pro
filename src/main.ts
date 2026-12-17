@@ -18,6 +18,7 @@ import dayjs from 'dayjs'
 import 'dayjs/locale/zh-cn'
 import utc from 'dayjs/plugin/utc'
 import timezone from 'dayjs/plugin/timezone'
+import { loadAccountsConfig, parseJsonFlexible, parseNameList } from './config'
 import type { DouyinCookie, SameSite } from './types/douyin-cookie'
 import type { Yiyan } from './types/yiyan'
 
@@ -25,7 +26,6 @@ dayjs.extend(utc)
 dayjs.extend(timezone)
 dayjs.locale('zh-cn')
 
-const DOUYIN_ACCOUNTS_KEY = 'DOUYIN_ACCOUNTS'
 const DOUYIN_COOKIE_KEY = 'DOUYIN_COOKIE'
 const DOUYIN_TARGET_NAMES_KEY = 'DOUYIN_TARGET_NAMES'
 const DOUYIN_TARGET_MODE_KEY = 'DOUYIN_TARGET_MODE'
@@ -971,16 +971,17 @@ function resolveYiyanIncludeSource(): boolean {
 
 /**
  * 解析续火目标模式：static 用固定名单，auto 按会话列表的火花标记自动选人。
+ * 未配置时返回 undefined，由调用方决定默认值（新配置默认 auto，旧版单账号默认 static）。
  */
-function resolveTargetMode(): TargetMode {
+function resolveTargetMode(): TargetMode | undefined {
   const mode = process.env[DOUYIN_TARGET_MODE_KEY]?.trim().toLowerCase()
 
-  if (!mode || mode === 'static') {
-    return 'static'
+  if (!mode) {
+    return undefined
   }
 
-  if (mode === 'auto') {
-    return 'auto'
+  if (mode === 'static' || mode === 'auto') {
+    return mode
   }
 
   throw new Error(`${DOUYIN_TARGET_MODE_KEY} 只能配置为 static 或 auto`)
@@ -996,13 +997,11 @@ function resolveTargetExclude(): string[] {
     return []
   }
 
-  const value = parseJson(text, DOUYIN_TARGET_EXCLUDE_KEY)
-
-  if (!Array.isArray(value) || value.some((name) => typeof name !== 'string')) {
-    throw new Error(`${DOUYIN_TARGET_EXCLUDE_KEY} 必须是字符串数组 JSON`)
+  if (text.startsWith('[')) {
+    return parseNameList(parseJson(text, DOUYIN_TARGET_EXCLUDE_KEY), DOUYIN_TARGET_EXCLUDE_KEY)
   }
 
-  return (value as string[]).map((name) => name.trim()).filter(Boolean)
+  return parseNameList(text, DOUYIN_TARGET_EXCLUDE_KEY)
 }
 
 /**
@@ -1469,11 +1468,12 @@ async function pushDigest(title: string, body: string): Promise<boolean> {
  * 解析多账号配置。未配置新变量时，回退到旧的单账号变量。
  */
 function resolveDouyinAccounts(globalMessageTemplate: string | undefined): DouyinAccount[] {
-  const accountsText = process.env[DOUYIN_ACCOUNTS_KEY]?.trim()
-  const targetMode = resolveTargetMode()
+  const configuredTargetMode = resolveTargetMode()
+  const legacyTargetMode = configuredTargetMode ?? 'static'
   const targetExclude = resolveTargetExclude()
+  const loaded = loadAccountsConfig()
 
-  if (!accountsText) {
+  if (!loaded) {
     const name = '默认账号'
     const profileDir = resolveAccountProfileDir(undefined, name)
     const legacyCookieText = process.env[DOUYIN_COOKIE_KEY]?.trim()
@@ -1485,34 +1485,22 @@ function resolveDouyinAccounts(globalMessageTemplate: string | undefined): Douyi
         name,
         cookies,
         profileDir,
-        targetNames: targetMode === 'auto' ? [] : resolveLegacyDouyinTargetNames(),
-        targetMode,
+        targetNames: legacyTargetMode === 'auto' ? [] : resolveLegacyDouyinTargetNames(),
+        targetMode: legacyTargetMode,
         targetExclude,
         messageTemplate: globalMessageTemplate,
       },
     ]
   }
 
-  const accountsValue = parseJson(accountsText, DOUYIN_ACCOUNTS_KEY)
-
-  if (!Array.isArray(accountsValue) || accountsValue.length === 0) {
-    throw new Error(`${DOUYIN_ACCOUNTS_KEY} 必须是非空账号数组 JSON`)
-  }
-
   const accountNames = new Set<string>()
 
-  return accountsValue.map((value, index) => {
-    const sourceName = `${DOUYIN_ACCOUNTS_KEY}[${index}]`
-
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-      throw new Error(`${sourceName} 必须是账号对象`)
-    }
-
-    const accountValue = value as Record<string, unknown>
+  return loaded.accounts.map((accountValue, index) => {
+    const sourceName = `${loaded.source}[${index}]`
     const name = resolveAccountName(accountValue.name, sourceName)
 
     if (accountNames.has(name)) {
-      throw new Error(`${DOUYIN_ACCOUNTS_KEY} 中存在重复账号名称：${name}`)
+      throw new Error(`${loaded.source} 中存在重复账号名称：${name}`)
     }
     accountNames.add(name)
 
@@ -1521,9 +1509,10 @@ function resolveDouyinAccounts(globalMessageTemplate: string | undefined): Douyi
       typeof accountValue.cookieFile === 'string' && accountValue.cookieFile.trim()
         ? accountValue.cookieFile.trim()
         : `data/cookies/${name}.json`
+    // 新配置（DOUYIN_ACCOUNTS / accounts.json）未指定模式时默认 auto，开箱即用。
     const accountTargetMode = resolveAccountTargetMode(
       accountValue.targetMode,
-      targetMode,
+      configuredTargetMode ?? 'auto',
       `${sourceName}.targetMode`,
     )
     const accountTargetExclude =
@@ -1576,11 +1565,7 @@ function resolveAccountTargetMode(
  * 解析字符串数组配置（如 targetExclude）。
  */
 function resolveStringArray(value: unknown, sourceName: string): string[] {
-  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
-    throw new Error(`${sourceName} 必须是字符串数组 JSON`)
-  }
-
-  return (value as string[]).map((item) => item.trim()).filter(Boolean)
+  return parseNameList(value, sourceName)
 }
 
 /**
@@ -1655,10 +1640,14 @@ function resolveLegacyDouyinTargetNames(): string[] {
     )
   }
 
-  return resolveTargetNameArray(
-    parseJson(targetNamesText, DOUYIN_TARGET_NAMES_KEY),
-    DOUYIN_TARGET_NAMES_KEY,
-  )
+  if (targetNamesText.startsWith('[')) {
+    return resolveTargetNameArray(
+      parseJson(targetNamesText, DOUYIN_TARGET_NAMES_KEY),
+      DOUYIN_TARGET_NAMES_KEY,
+    )
+  }
+
+  return resolveTargetNameArray(targetNamesText, DOUYIN_TARGET_NAMES_KEY)
 }
 
 function resolveCookieArray(value: unknown, sourceName: string): Cookie[] {
@@ -1670,17 +1659,13 @@ function resolveCookieArray(value: unknown, sourceName: string): Cookie[] {
 }
 
 function resolveTargetNameArray(value: unknown, sourceName: string): string[] {
-  const targetNames = value as unknown[]
+  const targetNames = parseNameList(value, sourceName)
 
-  if (
-    !Array.isArray(targetNames) ||
-    targetNames.length === 0 ||
-    targetNames.some((targetName) => typeof targetName !== 'string' || !targetName.trim())
-  ) {
-    throw new Error(`${sourceName} 必须是非空字符串数组`)
+  if (targetNames.length === 0) {
+    throw new Error(`${sourceName} 必须是非空字符串数组，或逗号分隔的字符串`)
   }
 
-  return targetNames.map((targetName) => (targetName as string).trim())
+  return targetNames
 }
 
 /**
@@ -1688,6 +1673,10 @@ function resolveTargetNameArray(value: unknown, sourceName: string): string[] {
  */
 function resolveOptionalTargetNameArray(value: unknown, sourceName: string): string[] {
   if (value === undefined || value === null) {
+    return []
+  }
+
+  if (typeof value === 'string' && !value.trim()) {
     return []
   }
 
@@ -1699,11 +1688,7 @@ function resolveOptionalTargetNameArray(value: unknown, sourceName: string): str
 }
 
 function parseJson(value: string, sourceName: string): unknown {
-  try {
-    return JSON.parse(value) as unknown
-  } catch (error) {
-    throw new Error(`${sourceName} 不是有效的 JSON`, { cause: error })
-  }
+  return parseJsonFlexible(value, sourceName)
 }
 
 /**
@@ -1759,7 +1744,8 @@ function toPlaywrightSameSite(sameSite: SameSite | null): Cookie['sameSite'] {
 // 作为脚本运行时才真正开跑；被其他脚本 import 时只暴露函数，方便本地验证模板渲染。
 if (import.meta.main) {
   main().catch((error: unknown) => {
-    console.error('启动 Chrome 访问抖音聊天页失败:', error)
+    const message = error instanceof Error ? error.message : String(error)
+    console.error(`运行失败：${message}`)
     process.exitCode = 1
   })
 }

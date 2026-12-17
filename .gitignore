@@ -137,6 +137,7 @@ dist
 .env
 .env.*
 !.env.example
+/accounts.json
 data/
 .state/
 .profile

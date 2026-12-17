@@ -4,6 +4,7 @@ import 'dotenv/config'
 import { chromium } from 'playwright'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { loadAccountsConfig } from '../src/config'
 
 interface AccountInput {
   name: string
@@ -15,10 +16,30 @@ interface AccountInput {
 const CHAT_PAGE = 'https://creator.douyin.com/creator-micro/data/following/chat'
 
 const accounts: AccountInput[] = (() => {
-  const raw = process.env.DOUYIN_ACCOUNTS?.trim()
-  if (raw) {
-    return JSON.parse(raw) as AccountInput[]
+  try {
+    const loaded = loadAccountsConfig()
+    if (loaded) {
+      return loaded.accounts.map((raw, index) => {
+        const name =
+          typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : `账号${index + 1}`
+        const account: AccountInput = { name }
+        if (Array.isArray(raw.cookie)) {
+          account.cookie = raw.cookie
+        }
+        if (typeof raw.cookieFile === 'string' && raw.cookieFile.trim()) {
+          account.cookieFile = raw.cookieFile.trim()
+        }
+        if (typeof raw.profileDir === 'string' && raw.profileDir.trim()) {
+          account.profileDir = raw.profileDir.trim()
+        }
+        return account
+      })
+    }
+  } catch (error) {
+    console.error('读取账号配置失败：' + (error as Error).message)
+    process.exit(3)
   }
+
   const cookieText = process.env.DOUYIN_COOKIE?.trim()
   const account: AccountInput = { name: '默认账号' }
   if (cookieText) {

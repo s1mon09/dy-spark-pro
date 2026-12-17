@@ -3,8 +3,9 @@
 import 'dotenv/config'
 import { chromium } from 'playwright'
 import { existsSync } from 'node:fs'
+import { resolveDefaultAccountName } from '../src/config'
 
-const accountName = process.argv[2]?.trim()
+const accountName = process.argv[2]?.trim() || resolveDefaultAccountName()
 const ownProfile = accountName ? `.profile-${accountName}` : '.profile'
 const profileDir =
   process.env.DOUYIN_PROFILE_DIR ||

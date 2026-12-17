@@ -5,6 +5,7 @@ import { chromium } from 'playwright'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { loadAccountsConfig } from '../src/config'
 
 type Level = 'ok' | 'warn' | 'fail'
 
@@ -54,7 +55,15 @@ try {
 
 // ---------- 2. 配置文件 ----------
 if (!existsSync('.env')) {
-  report('warn', '未找到 .env', '请执行：cp .env.example .env，并配置 DOUYIN_ACCOUNTS')
+  if (existsSync('accounts.json')) {
+    report('ok', '账号配置来自 accounts.json（未使用 .env）')
+  } else {
+    report(
+      'warn',
+      '未找到 .env 或 accounts.json',
+      '请执行：bun run setup 生成配置，或 cp .env.example .env 后配置 DOUYIN_ACCOUNTS',
+    )
+  }
 } else {
   report('ok', '.env 已存在')
 }
@@ -98,22 +107,18 @@ interface AccountLike {
   profileDir?: unknown
 }
 
-function listAccounts(): AccountLike[] {
-  const raw = process.env.DOUYIN_ACCOUNTS?.trim()
-  if (!raw) {
-    return [{ name: '默认账号' }]
-  }
-  const parsed = JSON.parse(raw) as unknown
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error('DOUYIN_ACCOUNTS 必须是非空数组 JSON')
-  }
-  return parsed as AccountLike[]
-}
-
-let accounts: AccountLike[]
+let accounts: AccountLike[] = []
+let configSource = '旧版单账号配置'
 try {
-  accounts = listAccounts()
-  report('ok', `解析到 ${accounts.length} 个账号`)
+  const loaded = loadAccountsConfig()
+  if (loaded) {
+    accounts = loaded.accounts as AccountLike[]
+    configSource = loaded.source
+    report('ok', `配置来源：${configSource}（${accounts.length} 个账号）`)
+  } else {
+    accounts = [{ name: '默认账号' }]
+    report('ok', '配置来源：旧版单账号（未设置 DOUYIN_ACCOUNTS，也没有 accounts.json）')
+  }
 } catch (error) {
   report('fail', '账号配置解析失败', (error as Error).message)
   accounts = []
@@ -178,21 +183,26 @@ for (const account of accounts) {
   }
 
   // 目标配置检查
+  const legacyDefaultMode = configSource === '旧版单账号配置' ? 'static' : 'auto'
   const mode =
-    typeof account.targetMode === 'string'
-      ? account.targetMode
-      : process.env.DOUYIN_TARGET_MODE || 'static'
-  if (mode === 'static' && !Array.isArray(account.targetNames)) {
+    (typeof account.targetMode === 'string' ? account.targetMode : undefined) ??
+    process.env.DOUYIN_TARGET_MODE ??
+    legacyDefaultMode
+  const hasTargetNames = Array.isArray(account.targetNames)
+    ? account.targetNames.length > 0
+    : typeof account.targetNames === 'string' && account.targetNames.trim().length > 0
+
+  if (mode === 'static' && !hasTargetNames) {
     const legacy = process.env.DOUYIN_TARGET_NAMES?.trim()
     if (!legacy) {
       report(
         'warn',
         'static 模式但没有配置 targetNames',
-        '请在账号配置里添加 targetNames，或把 targetMode 改为 auto',
+        '请在账号配置里添加 targetNames（好友名单），或把 targetMode 改为 auto',
       )
     }
   }
-  if (mode === 'auto' && account.targetNames === undefined) {
+  if (mode === 'auto') {
     report('ok', '自动模式（按会话列表火花标记选人）')
   }
 

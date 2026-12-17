@@ -4,6 +4,8 @@
   "license": "GPL-3.0-only",
   "scripts": {
     "start": "bun src/main.ts",
+    "setup": "bun scripts/setup.ts",
+    "config": "bun scripts/show-config.ts",
     "login": "bun scripts/login-qr.ts",
     "verify": "bun scripts/verify-accounts.ts",
     "whoami": "bun scripts/whoami.ts",

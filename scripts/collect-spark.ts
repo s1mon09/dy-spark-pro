@@ -3,9 +3,10 @@
 import 'dotenv/config'
 import { chromium } from 'playwright'
 import { existsSync } from 'node:fs'
+import { resolveDefaultAccountName } from '../src/config'
 import { recordSparkDays, scrapeSparkDays } from '../src/main'
 
-const accountName = process.argv[2]?.trim() || '默认账号'
+const accountName = process.argv[2]?.trim() || resolveDefaultAccountName()
 const ownProfile = `.profile-${accountName}`
 const profileDir =
   process.env.DOUYIN_PROFILE_DIR ||
