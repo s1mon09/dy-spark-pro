@@ -10,17 +10,7 @@ import 'dotenv/config'
 import { readFileSync, mkdirSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadAccountsConfig, resolveDefaultAccountName } from '../src/config'
-
-interface RawCookie {
-  name?: unknown
-  value?: unknown
-  domain?: unknown
-  path?: unknown
-  httpOnly?: unknown
-  secure?: unknown
-  sameSite?: unknown
-  expirationDate?: unknown
-}
+import { normalizeCookieEditorCookies } from '../src/cookie-format'
 
 function resolveAccountName(): string {
   const fromArg = process.argv[3]?.trim()
@@ -60,42 +50,8 @@ if (!Array.isArray(raw)) {
   process.exit(1)
 }
 
-const normalizeSameSite = (v: unknown): 'no_restriction' | 'lax' | 'strict' | 'unspecified' => {
-  if (v === 'no_restriction' || v === 'None') return 'no_restriction'
-  if (v === 'strict' || v === 'Strict') return 'strict'
-  if (v === 'lax' || v === 'Lax') return 'lax'
-  return 'unspecified'
-}
-
-const cookies = (raw as RawCookie[]).flatMap((c) => {
-  if (
-    !c ||
-    typeof c.name !== 'string' ||
-    !c.name ||
-    typeof c.value !== 'string' ||
-    c.value === ''
-  ) {
-    return []
-  }
-  const domain = typeof c.domain === 'string' ? c.domain : '.douyin.com'
-  const expirationDate =
-    typeof c.expirationDate === 'number' && c.expirationDate > 0 ? c.expirationDate : undefined
-  return [
-    {
-      domain,
-      expirationDate,
-      hostOnly: !domain.startsWith('.'),
-      httpOnly: Boolean(c.httpOnly),
-      name: c.name,
-      path: typeof c.path === 'string' ? c.path : '/',
-      sameSite: normalizeSameSite(c.sameSite),
-      secure: Boolean(c.secure),
-      session: expirationDate === undefined,
-      storeId: null,
-      value: c.value,
-    },
-  ]
-})
+// 字段规范化复用共享函数，与扫码导出路径保持一致（sameSite/session/空值过滤等只维护一份）。
+const cookies = normalizeCookieEditorCookies(raw)
 
 if (cookies.length === 0) {
   console.error('未从文件中解析出任何有效 Cookie（需含 name 与 value 字段）')

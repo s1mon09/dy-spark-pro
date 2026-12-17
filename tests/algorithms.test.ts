@@ -11,6 +11,11 @@ import {
   stripJsonComments,
 } from '../src/config'
 import {
+  normalizeCookieEditorCookies,
+  normalizePlaywrightCookies,
+  normalizeSameSite,
+} from '../src/cookie-format'
+import {
   isEditorCleared,
   normalizeMessageTemplate,
   normalizeSparkName,
@@ -265,5 +270,153 @@ describe('isEditorCleared 发送结果校验', () => {
 
   test('正文夹带空白仍未发送', () => {
     expect(isEditorCleared('  续火花  ')).toBe(false)
+  })
+})
+
+// ---------- cookie-format.ts：Cookie 规范化（扫码导出 / 本地导入共用） ----------
+
+describe('normalizeSameSite', () => {
+  test('Cookie-Editor 小写值与 Playwright Title-Case 值统一', () => {
+    expect(normalizeSameSite('no_restriction')).toBe('no_restriction')
+    expect(normalizeSameSite('None')).toBe('no_restriction')
+    expect(normalizeSameSite('lax')).toBe('lax')
+    expect(normalizeSameSite('Lax')).toBe('lax')
+    expect(normalizeSameSite('strict')).toBe('strict')
+    expect(normalizeSameSite('Strict')).toBe('strict')
+  })
+
+  test('未知值回退 unspecified', () => {
+    expect(normalizeSameSite('weird')).toBe('unspecified')
+    expect(normalizeSameSite(undefined)).toBe('unspecified')
+    expect(normalizeSameSite(123)).toBe('unspecified')
+  })
+})
+
+describe('normalizeCookieEditorCookies 本地导入规范化', () => {
+  test('过滤 null / 缺 name / 空 value', () => {
+    const raw = [
+      null,
+      { name: '', value: 'x' },
+      { name: 'noValue', value: '' },
+      { value: 'x' },
+      { name: 'ok', value: 'v' },
+    ]
+    const out = normalizeCookieEditorCookies(raw)
+    expect(out.length).toBe(1)
+    expect(out[0]?.name).toBe('ok')
+  })
+
+  test('默认值：domain/path/sameSite/session', () => {
+    const out = normalizeCookieEditorCookies([{ name: 'a', value: 'b' }])
+    expect(out[0]).toMatchObject({
+      domain: '.douyin.com',
+      path: '/',
+      hostOnly: false,
+      sameSite: 'unspecified',
+      session: true,
+      storeId: null,
+    })
+    expect(out[0]?.expirationDate).toBeUndefined()
+  })
+
+  test('带过期时间与 hostOnly 域名', () => {
+    const out = normalizeCookieEditorCookies([
+      {
+        name: 'u',
+        value: 'v',
+        domain: 'www.douyin.com',
+        expirationDate: 1800175766,
+        sameSite: 'None',
+        httpOnly: true,
+        secure: true,
+      },
+    ])
+    expect(out[0]).toMatchObject({
+      domain: 'www.douyin.com',
+      hostOnly: true,
+      expirationDate: 1800175766,
+      session: false,
+      sameSite: 'no_restriction',
+      httpOnly: true,
+      secure: true,
+    })
+  })
+
+  test('非数组输入返回空数组', () => {
+    expect(normalizeCookieEditorCookies(null)).toEqual([])
+    expect(normalizeCookieEditorCookies({})).toEqual([])
+  })
+})
+
+describe('normalizePlaywrightCookies 扫码导出规范化', () => {
+  test('expires<=0 视为 session cookie', () => {
+    const out = normalizePlaywrightCookies([
+      {
+        domain: '.douyin.com',
+        expires: -1,
+        httpOnly: true,
+        name: 'sessionid',
+        path: '/',
+        sameSite: 'Lax',
+        secure: true,
+        value: 'sess',
+      },
+    ])
+    expect(out[0]).toMatchObject({
+      name: 'sessionid',
+      session: true,
+      sameSite: 'lax',
+      hostOnly: false,
+    })
+    expect(out[0]?.expirationDate).toBeUndefined()
+  })
+
+  test('expires>0 记录过期时间', () => {
+    const out = normalizePlaywrightCookies([
+      {
+        domain: 'www.douyin.com',
+        expires: 1800175766,
+        httpOnly: false,
+        name: 'UIFID',
+        path: '/',
+        sameSite: 'None',
+        secure: true,
+        value: 'u',
+      },
+    ])
+    expect(out[0]).toMatchObject({
+      expirationDate: 1800175766,
+      session: false,
+      hostOnly: true,
+      sameSite: 'no_restriction',
+    })
+  })
+
+  test('与本地导入路径对同一 cookie 产出一致', () => {
+    const pw = normalizePlaywrightCookies([
+      {
+        domain: '.douyin.com',
+        expires: -1,
+        httpOnly: true,
+        name: 'sessionid',
+        path: '/',
+        sameSite: 'Lax',
+        secure: true,
+        value: 'sess',
+      },
+    ])
+    const ce = normalizeCookieEditorCookies([
+      {
+        domain: '.douyin.com',
+        name: 'sessionid',
+        path: '/',
+        sameSite: 'lax',
+        httpOnly: true,
+        secure: true,
+        session: true,
+        value: 'sess',
+      },
+    ])
+    expect(pw).toEqual(ce)
   })
 })

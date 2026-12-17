@@ -14,6 +14,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { loadAccountsConfig } from '../src/config'
+import { normalizePlaywrightCookies } from '../src/cookie-format'
 
 function resolveAccountName(): string {
   const fromArg = process.argv[2]?.trim()
@@ -59,14 +60,38 @@ if (!process.env.DISPLAY && process.platform === 'linux') {
   console.log(`  xvfb-run -a bun scripts/login-qr.ts "${accountName}"\n`)
 }
 
-const pageHtml = `<!doctype html>
-<html><head><meta charset="utf-8"><meta http-equiv="refresh" content="2">
-<title>抖音扫码登录</title></head>
-<body style="margin:0;background:#fff;font-family:-apple-system,'PingFang SC',sans-serif;text-align:center">
-<div style="padding:12px 0;font-size:18px;color:#111">用抖音 App 扫一扫</div>
-<img id="qr" src="/qr.png" style="width:340px;max-width:92vw;image-rendering:pixelated;border:1px solid #ddd">
-<div style="padding:10px;font-size:13px;color:#888">二维码每 25 秒自动刷新，请在手机上确认登录</div>
-</body></html>`
+/**
+ * 扫码页状态机：脚本主循环更新，页面通过 /status 轮询，用户能实时看到当前进度。
+ * phase: starting | waiting | scanning | checking | risk | success | failed | timeout
+ */
+type LoginPhase =
+  | 'starting'
+  | 'waiting'
+  | 'scanning'
+  | 'checking'
+  | 'risk'
+  | 'success'
+  | 'failed'
+  | 'timeout'
+
+interface LoginStatus {
+  phase: LoginPhase
+  message: string
+  account: string
+  updatedAt: number
+}
+
+const status: LoginStatus = {
+  phase: 'starting',
+  message: '正在打开抖音登录页…',
+  account: accountName,
+  updatedAt: Date.now(),
+}
+const setStatus = (phase: LoginPhase, message: string) => {
+  status.phase = phase
+  status.message = message
+  status.updatedAt = Date.now()
+}
 
 function lanPageUrls(): string[] {
   const urls: string[] = []
@@ -80,6 +105,124 @@ function lanPageUrls(): string[] {
   return urls
 }
 
+const pageHtml = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>抖音扫码登录 · ${accountName}</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f5f6f8; --card:#fff; --fg:#161823; --sub:#8a8d99;
+    --line:#eceef2; --accent:#fe2c55; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14151a; --card:#1e2028; --fg:#e8e9ed;
+    --sub:#9296a3; --line:#2c2f3a; } }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--fg);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+    display:flex; align-items:center; justify-content:center; padding:20px; }
+  .card { width:100%; max-width:400px; background:var(--card); border:1px solid var(--line);
+    border-radius:20px; padding:26px 22px 22px; box-shadow:0 12px 40px rgba(0,0,0,.08);
+    text-align:center; }
+  .logo { width:44px;height:44px;border-radius:12px;background:var(--accent);color:#fff;
+    display:flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;
+    margin:0 auto 12px; }
+  h1 { font-size:19px; margin:0 0 4px; font-weight:600; }
+  .acct { font-size:12px; color:var(--sub); margin-bottom:18px; }
+  .qrbox { position:relative; display:inline-block; padding:10px; background:#fff;
+    border-radius:14px; border:1px solid var(--line); line-height:0; }
+  .qrbox img { width:260px; max-width:74vw; image-rendering:pixelated; border-radius:6px; }
+  .qrbox.mask img { filter:blur(6px) grayscale(.6); opacity:.45; }
+  .overlay { position:absolute; inset:10px; display:none; flex-direction:column; align-items:center;
+    justify-content:center; gap:8px; text-align:center; padding:16px; line-height:1.5; }
+  .qrbox.mask .overlay { display:flex; }
+  .overlay .big { font-size:15px; font-weight:600; }
+  .overlay .small { font-size:12px; color:#555; }
+  .status { display:flex; align-items:center; justify-content:center; gap:8px; margin:18px 0 4px;
+    font-size:14px; font-weight:500; }
+  .dot { width:9px;height:9px;border-radius:50%;background:var(--warn);
+    box-shadow:0 0 0 4px rgba(245,158,11,.15); animation:pulse 1.6s infinite; }
+  .ok .dot { background:var(--ok); box-shadow:0 0 0 4px rgba(34,197,94,.15); animation:none; }
+  .err .dot { background:var(--err); box-shadow:0 0 0 4px rgba(239,68,68,.15); animation:none; }
+  @keyframes pulse { 50% { opacity:.45; } }
+  .hint { font-size:12px; color:var(--sub); min-height:32px; line-height:1.5; margin-top:6px; }
+  .steps { text-align:left; margin:18px 0 0; padding:14px 16px; border-radius:12px;
+    background:var(--bg); font-size:12.5px; color:var(--sub); line-height:1.9; }
+  .steps b { color:var(--fg); font-weight:600; }
+  .steps .n { display:inline-flex; width:18px;height:18px;border-radius:50%;background:var(--accent);
+    color:#fff;font-size:11px;align-items:center;justify-content:center;margin-right:6px; }
+  .foot { font-size:11px; color:var(--sub); margin-top:14px; }
+</style></head>
+<body>
+<div class="card" id="card">
+  <div class="logo">抖</div>
+  <h1>抖音扫码登录</h1>
+  <div class="acct">账号：${accountName}</div>
+  <div class="qrbox" id="qrbox">
+    <img id="qr" src="/qr.png" alt="登录二维码">
+    <div class="overlay" id="overlay">
+      <div class="big" id="ovBig"></div>
+      <div class="small" id="ovSmall"></div>
+    </div>
+  </div>
+  <div class="status" id="statusRow"><span class="dot"></span><span id="msg">正在初始化…</span></div>
+  <div class="hint" id="hint">请在手机上完成确认</div>
+  <div class="steps">
+    <div><span class="n">1</span><b>打开抖音 App</b>，点击右上角「＋」→「扫一扫」</div>
+    <div><span class="n">2</span><b>扫描上方二维码</b>（每 25 秒自动刷新）</div>
+    <div><span class="n">3</span>在手机上点<b>「确认登录」</b>，本页会自动更新状态</div>
+  </div>
+  <div class="foot" id="foot">状态实时同步 · 无需手动刷新本页</div>
+</div>
+<script>
+(function () {
+  var card=document.getElementById('card'), qrbox=document.getElementById('qrbox'),
+      qr=document.getElementById('qr'), msg=document.getElementById('msg'),
+      hint=document.getElementById('hint'), statusRow=document.getElementById('statusRow'),
+      ovBig=document.getElementById('ovBig'), ovSmall=document.getElementById('ovSmall'),
+      foot=document.getElementById('foot');
+  var lastPhase='', lastQr=0, start=Date.now();
+  var COPY={
+    starting:['正在准备二维码…','马上就好，请稍候',''],
+    waiting:['等待扫码','请用抖音 App 扫一扫上方二维码','waiting'],
+    scanning:['已扫描，请在手机确认','手机上点「确认登录」后自动继续','waiting'],
+    checking:['正在校验登录态…','即将完成，请勿关闭页面',''],
+    risk:['检测到安全验证','当前网络触发抖音风控，脚本已停止','risk'],
+    success:['登录成功','Cookie 已保存，可关闭本页回到终端','ok'],
+    failed:['登录校验未通过','请改用本地 Cookie 导入方式','err'],
+    timeout:['等待超时','请回到终端重新运行获取新二维码','err']
+  };
+  function tick(){ return Math.floor((Date.now()-start)/1000); }
+  function apply(s){
+    var c=COPY[s.phase]||COPY.starting;
+    if(s.phase!==lastPhase){
+      statusRow.className='status'+(c[2]==='ok'?' ok':c[2]==='err'?' err':'');
+      qrbox.className='qrbox'+(c[2]==='risk'||c[2]==='err'?' mask':'');
+      msg.textContent=c[0]; hint.textContent=c[1];
+      ovBig.textContent=c[0]; ovSmall.textContent=c[1];
+      foot.textContent='状态实时同步 · 已等待 '+tick()+' 秒';
+      lastPhase=s.phase;
+    } else {
+      foot.textContent='状态实时同步 · 已等待 '+tick()+' 秒';
+    }
+    if(s.message && s.message!==c[0]) hint.textContent=s.message;
+  }
+  function loadQr(){ qr.src='/qr.png?t='+Date.now(); lastQr=Date.now(); }
+  function poll(){
+    fetch('/status',{cache:'no-store'}).then(function(r){return r.json();}).then(function(s){
+      apply(s);
+      if(s.phase==='success'||s.phase==='timeout'||s.phase==='failed'||s.phase==='risk'){
+        if(s.updatedAt && s.updatedAt!==lastQr){ /* 终态停止刷码由下方判断 */ }
+      }
+    }).catch(function(){});
+  }
+  loadQr(); poll();
+  setInterval(poll,1500);
+  setInterval(function(){
+    if(lastPhase==='success'||lastPhase==='timeout'||lastPhase==='failed'||lastPhase==='risk') return;
+    loadQr();
+  },3000);
+})();
+</script>
+</body></html>`
+
 let qrServer: Server | undefined
 if (port > 0) {
   qrServer = createServer((req, res) => {
@@ -91,6 +234,14 @@ if (port > 0) {
       } catch {
         res.end()
       }
+      return
+    }
+    if (pathname === '/status') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      })
+      res.end(JSON.stringify(status))
       return
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
@@ -278,19 +429,24 @@ for (let k = 0; k < 26; k += 1) {
   await page.waitForTimeout(1500)
 }
 if (qrShown) {
+  setStatus('waiting', '请用抖音 App 扫码，并在手机上点「确认登录」')
   console.log('二维码已出现，请用抖音 App 扫码并在手机上确认登录\n')
 } else {
+  setStatus('starting', '暂未检测到二维码，正在尝试刷新页面…')
   console.log('暂未检测到二维码，继续尝试刷新页面…\n')
 }
 
 const MAX_LOGIN_ROUNDS = 900
 let logged = false
+let riskAborted = false
 let lastCheck = 0
 
 for (let i = 0; i < MAX_LOGIN_ROUNDS && !pageClosed; i += 1) {
   // 先判风控页：命中说明是机房 IP 触发的验证，不是二维码，继续截图和轮询都没有意义。
   const risk = await detectRiskPage()
   if (risk) {
+    riskAborted = true
+    setStatus('risk', `检测到安全验证（${risk}）：机房 IP 触发风控，脚本已停止`)
     console.log(`\n⛔ 检测到风控验证页（${risk}）：当前网络多为机房 IP，抖音要求二次安全验证。`)
     console.log('   自动脚本无法也不应绕过此验证。请改用本地登录态导入：')
     console.log('   1) 在你本地浏览器登录抖音，用 Cookie-Editor 导出 JSON')
@@ -309,6 +465,7 @@ for (let i = 0; i < MAX_LOGIN_ROUNDS && !pageClosed; i += 1) {
   )
   if (isLogged) {
     logged = true
+    setStatus('checking', '已检测到扫码成功，正在校验登录态…')
     break
   }
 
@@ -353,27 +510,8 @@ for (let i = 0; i < MAX_LOGIN_ROUNDS && !pageClosed; i += 1) {
 
 if (logged) {
   // 抖音登录 Cookie 是 session cookie，不随 profile 持久化，登录成功立即导出。
-  const cookies = await ctx.cookies()
-  const exported = cookies.map((c) => ({
-    domain: c.domain,
-    expirationDate: c.expires && c.expires > 0 ? c.expires : undefined,
-    hostOnly: !c.domain.startsWith('.'),
-    httpOnly: c.httpOnly,
-    name: c.name,
-    path: c.path,
-    sameSite:
-      c.sameSite === 'None'
-        ? 'no_restriction'
-        : c.sameSite === 'Lax'
-          ? 'lax'
-          : c.sameSite === 'Strict'
-            ? 'strict'
-            : 'unspecified',
-    secure: c.secure,
-    session: !c.expires || c.expires <= 0,
-    storeId: null,
-    value: c.value,
-  }))
+  // 字段映射复用共享规范化函数，与本地 Cookie 导入路径保持一致。
+  const exported = normalizePlaywrightCookies(await ctx.cookies())
 
   // 自检前置：私信页渲染成功、且未命中风控/失效文案，才落盘，避免留下无效登录态。
   await page
@@ -407,6 +545,7 @@ if (logged) {
   )
 
   if (riskOnCheck || invalidOnCheck) {
+    setStatus('failed', `登录态校验未通过（${riskOnCheck ?? '登录态失效'}），请改用本地 Cookie 导入`)
     console.log(`⛔ 自检未通过（${riskOnCheck ?? '登录态失效'}），已放弃保存 Cookie。`)
     console.log('   请改用本地登录态导入：bun scripts/import-cookie.ts "' + accountName + '" <cookie.json>')
     process.exitCode = 1
@@ -417,6 +556,7 @@ if (logged) {
       )
     }
     writeFileSync(cookieFile, JSON.stringify(exported, null, 2), { encoding: 'utf8', mode: 0o600 })
+    setStatus('success', '登录成功，Cookie 已保存，可关闭本页')
     console.log('\n✅ 登录成功')
     console.log(`   已保存 ${exported.length} 条 Cookie：${cookieFile}`)
     console.log('\n下一步：')
@@ -430,7 +570,8 @@ if (logged) {
     console.log('   2. 运行 bun run doctor 检查环境与登录态')
     console.log('   3. 运行 bun start 开始续火')
   }
-} else if (!pageClosed) {
+} else if (!pageClosed && !riskAborted) {
+  setStatus('timeout', '等待扫码超时，请重新运行命令获取新的二维码')
   console.log('\n⏱ 等待扫码超时，请重新运行命令获取新的二维码')
   process.exitCode = 1
 }
