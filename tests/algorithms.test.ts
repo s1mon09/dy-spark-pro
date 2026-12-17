@@ -1,0 +1,269 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import dayjs from 'dayjs'
+import utc from 'dayjs/plugin/utc'
+import timezone from 'dayjs/plugin/timezone'
+
+import {
+  loadAccountsConfig,
+  parseAccountsEnvText,
+  parseJsonFlexible,
+  parseNameList,
+  stripJsonComments,
+} from '../src/config'
+import {
+  isEditorCleared,
+  normalizeMessageTemplate,
+  normalizeSparkName,
+  renderMessageTemplate,
+  resolveFestivalGreeting,
+  resolveTimeGreeting,
+  selectAutoTargets,
+  type SparkDayEntry,
+} from '../src/main'
+
+dayjs.extend(utc)
+dayjs.extend(timezone)
+
+// ---------- config.ts：宽松 JSON 解析 ----------
+
+describe('stripJsonComments', () => {
+  test('去掉行注释与块注释', () => {
+    expect(stripJsonComments('[1, // 这是注释\n 2]')).toBe('[1, \n 2]')
+    expect(stripJsonComments('{"a":1 /* 块注释 */}')).toBe('{"a":1 }')
+  })
+
+  test('移除数组与对象里的尾逗号', () => {
+    expect(stripJsonComments('[1, 2, 3,]')).toBe('[1, 2, 3]')
+    expect(stripJsonComments('{"a":1,"b":2,}')).toBe('{"a":1,"b":2}')
+  })
+
+  test('不误删字符串内部的 // 与逗号', () => {
+    const input = '{"url":"https://x.com/a,b","tpl":"A,B//C"}'
+    expect(stripJsonComments(input)).toBe(input)
+  })
+
+  test('块注释中的换行被保留', () => {
+    expect(stripJsonComments('/*a\nb*/1')).toBe('\n1')
+  })
+
+  test('注释后紧跟尾逗号仍被移除', () => {
+    expect(stripJsonComments('[1, /*c*/ ]')).toBe('[1  ]')
+  })
+})
+
+describe('parseJsonFlexible', () => {
+  test('兼容 BOM、注释与尾逗号', () => {
+    const value = parseJsonFlexible('\uFEFF{ // 头\n "a": [1,2,],\n}', 'test')
+    expect(value).toEqual({ a: [1, 2] })
+  })
+
+  test('非法 JSON 抛出带来源名的中文错误', () => {
+    expect(() => parseJsonFlexible('{a:1}', 'MY_SOURCE')).toThrow(/MY_SOURCE/)
+  })
+})
+
+describe('parseNameList', () => {
+  test('逗号、中文逗号、换行混合分隔并去空', () => {
+    expect(parseNameList(' 张三,李四， 王五 \n 赵六 ', 'names')).toEqual([
+      '张三',
+      '李四',
+      '王五',
+      '赵六',
+    ])
+  })
+
+  test('字符串数组同样去空白去空项', () => {
+    expect(parseNameList([' a ', '', 'b'], 'names')).toEqual(['a', 'b'])
+  })
+
+  test('非字符串元素抛错', () => {
+    expect(() => parseNameList(['a', 1], 'names')).toThrow()
+  })
+})
+
+describe('parseAccountsEnvText', () => {
+  test('逗号分隔的名字列表默认 auto 模式', () => {
+    expect(parseAccountsEnvText('账号A,账号B')).toEqual([
+      { name: '账号A', targetMode: 'auto' },
+      { name: '账号B', targetMode: 'auto' },
+    ])
+  })
+
+  test('JSON 数组带注释与尾逗号', () => {
+    const text = '[ // 配置\n {"name":"甲","targetMode":"static","targetNames":"好友1,好友2",},\n]'
+    expect(parseAccountsEnvText(text)).toEqual([
+      { name: '甲', targetMode: 'static', targetNames: '好友1,好友2' },
+    ])
+  })
+
+  test('单个账号对象可省略外层数组', () => {
+    expect(parseAccountsEnvText('{"name":"独苗"}')).toEqual([
+      { name: '独苗' },
+    ])
+  })
+})
+
+describe('loadAccountsConfig 优先级', () => {
+  const saved = {
+    envAccounts: process.env.DOUYIN_ACCOUNTS,
+    envFile: process.env.DOUYIN_ACCOUNTS_FILE,
+  }
+
+  afterEach(() => {
+    if (saved.envAccounts === undefined) delete process.env.DOUYIN_ACCOUNTS
+    else process.env.DOUYIN_ACCOUNTS = saved.envAccounts
+    if (saved.envFile === undefined) delete process.env.DOUYIN_ACCOUNTS_FILE
+    else process.env.DOUYIN_ACCOUNTS_FILE = saved.envFile
+  })
+
+  test('DOUYIN_ACCOUNTS 环境变量优先', () => {
+    process.env.DOUYIN_ACCOUNTS = '环境账号'
+    process.env.DOUYIN_ACCOUNTS_FILE = ''
+    const loaded = loadAccountsConfig()
+    expect(loaded?.source).toBe('DOUYIN_ACCOUNTS')
+    expect(loaded?.accounts[0]?.name).toBe('环境账号')
+  })
+})
+
+// ---------- main.ts：火花选人 ----------
+
+const entry = (name: string, days?: number): SparkDayEntry => ({
+  name,
+  days,
+  raw: days === undefined ? '重燃中 1/3' : String(days),
+})
+
+describe('normalizeSparkName', () => {
+  test('去掉所有空白', () => {
+    expect(normalizeSparkName('张 三')).toBe('张三')
+    expect(normalizeSparkName('A\t B　C')).toBe('ABC')
+  })
+
+  test('全角 ASCII 折成半角', () => {
+    expect(normalizeSparkName('ＡＢＣ１２３')).toBe('ABC123')
+  })
+})
+
+describe('selectAutoTargets', () => {
+  test('按火花标记选人并按规范化名字排除', () => {
+    const map = new Map<string, SparkDayEntry>([
+      ['张三', entry('张三', 10)],
+      ['李四', entry('李四', 5)],
+      ['王五', entry('王五', 3)],
+    ])
+    const targets = selectAutoTargets('acc', map, ['李 四'])
+    expect(targets).toEqual(['张三', '王五'])
+  })
+
+  test('排除名单为空时全部选中', () => {
+    const map = new Map<string, SparkDayEntry>([['张三', entry('张三', 10)]])
+    expect(selectAutoTargets('acc', map, [])).toEqual(['张三'])
+  })
+})
+
+// ---------- main.ts：消息模板 ----------
+
+describe('normalizeMessageTemplate', () => {
+  test('把字面 \\n 转成真实换行', () => {
+    expect(normalizeMessageTemplate('第一行\\n第二行', 't')).toBe('第一行\n第二行')
+  })
+
+  test('未知占位符抛错', () => {
+    expect(() => normalizeMessageTemplate('{{friend}} {{unknown}}', 'TPL')).toThrow(/unknown/)
+  })
+})
+
+describe('renderMessageTemplate', () => {
+  test('替换占位符并剔除内容为空的整行', () => {
+    const template = '{{friend}}，火花第 {{streak}} 天\n{{yiyan}}\n{{from}}'
+    const result = renderMessageTemplate(template, {
+      account: 'acc',
+      friend: '张三',
+      yiyan: undefined,
+      streak: 12,
+    })
+    expect(result).toBe('张三，火花第 12 天')
+    expect(result).not.toContain('{{')
+  })
+
+  test('收拾连续空行与首尾空白', () => {
+    const template = '\n{{friend}}\n\n\n{{yiyan}}\n'
+    const result = renderMessageTemplate(template, {
+      account: 'acc',
+      friend: '李四',
+      yiyan: { hitokoto: '一言内容', from: '出处' } as never,
+      streak: undefined,
+    })
+    expect(result).toBe('李四\n一言内容')
+  })
+})
+
+// ---------- main.ts：问候与节日 ----------
+
+describe('resolveTimeGreeting', () => {
+  test('按时段返回问候', () => {
+    expect(resolveTimeGreeting(3)).toBe('夜深了')
+    expect(resolveTimeGreeting(7)).toBe('早上好')
+    expect(resolveTimeGreeting(11)).toBe('上午好')
+    expect(resolveTimeGreeting(13)).toBe('中午好')
+    expect(resolveTimeGreeting(17)).toBe('下午好')
+    expect(resolveTimeGreeting(22)).toBe('晚上好')
+  })
+})
+
+describe('resolveFestivalGreeting', () => {
+  const today = dayjs().tz('Asia/Shanghai').format('MM-DD')
+  const savedBirthdays = process.env.SPARK_BIRTHDAYS
+  const savedFestivals = process.env.SPARK_FESTIVALS
+
+  afterEach(() => {
+    if (savedBirthdays === undefined) delete process.env.SPARK_BIRTHDAYS
+    else process.env.SPARK_BIRTHDAYS = savedBirthdays
+    if (savedFestivals === undefined) delete process.env.SPARK_FESTIVALS
+    else process.env.SPARK_FESTIVALS = savedFestivals
+  })
+
+  test('生日优先', () => {
+    process.env.SPARK_BIRTHDAYS = JSON.stringify({ 小明: today })
+    process.env.SPARK_FESTIVALS = JSON.stringify({ [today]: '节日话术' })
+    expect(resolveFestivalGreeting('小明')).toContain('生日')
+  })
+
+  test('自定义节日命中', () => {
+    process.env.SPARK_BIRTHDAYS = '{}'
+    process.env.SPARK_FESTIVALS = JSON.stringify({ [today]: '今日特别问候' })
+    expect(resolveFestivalGreeting('小华')).toBe('今日特别问候')
+  })
+
+  test('缓存键随环境文本变化而失效', () => {
+    process.env.SPARK_BIRTHDAYS = '{}'
+    process.env.SPARK_FESTIVALS = JSON.stringify({ [today]: '第一版' })
+    expect(resolveFestivalGreeting('任何人')).toBe('第一版')
+    process.env.SPARK_FESTIVALS = JSON.stringify({ [today]: '第二版' })
+    expect(resolveFestivalGreeting('任何人')).toBe('第二版')
+  })
+})
+
+// ---------- main.ts：发送消息结果校验 ----------
+
+describe('isEditorCleared 发送结果校验', () => {
+  test('空字符串视为已发送', () => {
+    expect(isEditorCleared('')).toBe(true)
+  })
+
+  test('纯空白/换行视为已发送', () => {
+    expect(isEditorCleared('  \n\t ')).toBe(true)
+  })
+
+  test('零宽字符残留视为已发送', () => {
+    expect(isEditorCleared('\u200B\u200C\uFEFF')).toBe(true)
+  })
+
+  test('仍有正文视为未发送', () => {
+    expect(isEditorCleared('续火花呀')).toBe(false)
+  })
+
+  test('正文夹带空白仍未发送', () => {
+    expect(isEditorCleared('  续火花  ')).toBe(false)
+  })
+})

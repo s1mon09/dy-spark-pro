@@ -45,6 +45,9 @@ const MAX_ACCOUNT_ATTEMPTS = 3
 const ATTEMPT_TIMEOUT_MS = 8 * 60 * 1000
 const CONVERSATION_RETRY_LIMIT = 2
 const CONVERSATION_RETRY_INTERVAL = 2000
+// 发送消息后等待输入框清空（消息真正离开输入框）的轮询上限，避免按了 Enter 却没发出去仍记为已发送。
+const SEND_VERIFY_TIMEOUT = 5000
+const SEND_VERIFY_INTERVAL = 200
 const SENT_STATE_DIRECTORY = '.state'
 const SPARK_HISTORY_DIRECTORY = 'data'
 const SPARK_HISTORY_DB = `${SPARK_HISTORY_DIRECTORY}/spark.db`
@@ -85,13 +88,13 @@ const MESSAGE_TEMPLATE_PLACEHOLDERS = [
 
 type MessageTemplatePlaceholder = (typeof MESSAGE_TEMPLATE_PLACEHOLDERS)[number]
 
-interface SparkDayEntry {
+export interface SparkDayEntry {
   name: string
   days: number | undefined
   raw: string
 }
 
-interface MessageTemplateContext {
+export interface MessageTemplateContext {
   account: string
   friend: string
   yiyan: Yiyan | undefined
@@ -137,7 +140,7 @@ async function main(): Promise<void> {
     }
 
     const sentToday = await loadSentTargets(account.name)
-    const remaining = account.targetNames.filter((name) => !sentToday.has(name))
+    const remaining = account.targetNames.filter((name) => !sentToday.has(normalizeSparkName(name)))
     if (remaining.length === 0) {
       console.log(`[${account.name}] 今天已全部发送，跳过`)
       continue
@@ -428,7 +431,7 @@ async function runDouyinAccount(
       /\{\{\s*(yiyan|from)\s*\}\}/.test(account.messageTemplate)
 
     for (const targetName of targetNames) {
-      if (sentToday.has(targetName)) {
+      if (sentToday.has(normalizeSparkName(targetName))) {
         console.log(`[${account.name}] 今天已发送过，跳过：${targetName}`)
         continue
       }
@@ -502,7 +505,14 @@ async function runDouyinAccount(
 
       await page.keyboard.insertText(message)
       await page.keyboard.press('Enter')
-      sentToday.add(targetName)
+      // 校验消息真的离开输入框，避免"按了 Enter 但没发出去"仍被记为已发送、导致火花中断。
+      const sent = await waitMessageSent(editorInput, account.name, targetName)
+      if (!sent) {
+        await captureFailureScreenshot(page, `${account.name}-${targetName}-send`)
+        failedNames.push(targetName)
+        continue
+      }
+      sentToday.add(normalizeSparkName(targetName))
       sentCount += 1
       await saveSentTargets(account.name, sentToday)
       console.log(`[${account.name}] 已发送消息：${targetName}`)
@@ -753,25 +763,26 @@ async function openConversationFromList(
  * 在虚拟滚动的会话列表里找到目标好友的序号，找不到返回 -1。
  */
 async function findConversationIndex(page: Page, targetName: string): Promise<number> {
-  const readIndex = () =>
+  // 一次读出当前屏的标题，规范化比较统一放到 Node 侧复用 normalizeSparkName，
+  // 避免浏览器端再维护一套「去空格」规则而与火花名单匹配走偏。
+  const readTitles = () =>
     page
-      .evaluate((name) => {
-        const items = Array.from(document.querySelectorAll('.conversationConversationItemwrapper'))
-
-        return items.findIndex(
+      .evaluate(() =>
+        Array.from(document.querySelectorAll('.conversationConversationItemwrapper')).map(
           (item) =>
-            (item.querySelector('.conversationConversationItemtitle')?.textContent ?? '')
-              .replace(/\s+/g, ' ')
-              .trim() === name,
-        )
-      }, targetName)
-      .catch(() => -1)
+            (item.querySelector('.conversationConversationItemtitle')?.textContent ?? '').trim(),
+        ),
+      )
+      .catch(() => [] as string[])
+
+  const wanted = normalizeSparkName(targetName)
 
   await scrollConversationList(page, 'top')
-  await page.waitForTimeout(400)
+  await page.waitForTimeout(300)
 
   for (let round = 0; round < 25; round += 1) {
-    const index = await withTimeout(readIndex(), 20000, '读取会话序号超时').catch(() => -1)
+    const titles = await withTimeout(readTitles(), 20000, '读取会话列表超时').catch(() => [])
+    const index = titles.findIndex((title) => normalizeSparkName(title) === wanted)
 
     if (index >= 0) {
       return index
@@ -783,7 +794,9 @@ async function findConversationIndex(page: Page, targetName: string): Promise<nu
       break
     }
 
-    await page.waitForTimeout(800)
+    // 列表项在收到列表数据后还需要一帧渲染，滚动后给一次短等待即可；
+    // 比原来固定 800ms 更快，同时保留足够时间让虚拟列表挂载新项。
+    await page.waitForTimeout(450)
   }
 
   return -1
@@ -837,9 +850,13 @@ async function loadSentTargets(accountName: string): Promise<Set<string>> {
     const raw = await readFile(sentStatePath(accountName), 'utf8')
     const parsed: unknown = JSON.parse(raw)
 
+    // 统一按规范化 key 存储，兼容旧文件里带空格/全角的名字，避免同一好友被重复发送。
     return new Set(
       Array.isArray(parsed)
-        ? parsed.filter((item): item is string => typeof item === 'string')
+        ? parsed
+            .filter((item): item is string => typeof item === 'string')
+            .map(normalizeSparkName)
+            .filter(Boolean)
         : [],
     )
   } catch {
@@ -886,6 +903,31 @@ function toSafeFileName(value: string): string {
 
 function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error))
+}
+
+/**
+ * 判断发送消息后编辑器是否已清空（消息真正离开输入框）。
+ * 只做空白归一化，避免零宽字符/换行残留造成误判。导出供单测。
+ */
+export function isEditorCleared(editorText: string): boolean {
+  return editorText.replace(/[\s\u200B-\u200D\uFEFF]/g, '').length === 0
+}
+
+/**
+ * 按 Enter 后轮询等待消息离开输入框：编辑器清空视为发送成功。
+ * 超时返回 false，外层据此不把该好友记为"已发送"，交给后续窗口重试。
+ */
+async function waitMessageSent(editorInput: Locator, accountName: string, targetName: string): Promise<boolean> {
+  const deadline = Date.now() + SEND_VERIFY_TIMEOUT
+  while (Date.now() < deadline) {
+    const text = await editorInput.textContent().catch(() => null)
+    if (text !== null && isEditorCleared(text)) {
+      return true
+    }
+    await new Promise((resolve) => setTimeout(resolve, SEND_VERIFY_INTERVAL))
+  }
+  console.log(`[${accountName}] 消息未在预期时间内离开输入框，可能发送失败：${targetName}`)
+  return false
 }
 
 /**
@@ -1020,7 +1062,7 @@ function resolveSparkMessageTemplate(): string | undefined {
 /**
  * 校验并标准化消息模板。
  */
-function normalizeMessageTemplate(template: string, sourceName: string): string {
+export function normalizeMessageTemplate(template: string, sourceName: string): string {
   // 启动时就校验占位符，避免把写错的 {{xxx}} 原样发给好友。
   const unknownPlaceholders = [
     ...new Set(
@@ -1083,15 +1125,22 @@ export function renderMessageTemplate(template: string, context: MessageTemplate
     })
 }
 
-function normalizeSparkName(value: string): string {
-  return value.replace(/\s+/g, '')
+/**
+ * 火花名单比较用的规范化：去掉所有空白，并把全角 ASCII 字符折成半角。
+ * 抖音会话标题里的空格、全角字母/数字经常和备注名不一致，统一后再比对可显著降低漏配。
+ */
+export function normalizeSparkName(value: string): string {
+  return value
+    .replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .replace(/\u3000/g, ' ')
+    .replace(/\s+/g, '')
 }
 
 /**
  * 自动模式：会话列表里所有带火花标记的会话都是续火目标。
  * 排除名单按去掉空白后的名字匹配，避免名字里多一个空格就排除失效。
  */
-function selectAutoTargets(
+export function selectAutoTargets(
   accountName: string,
   sparkDays: Map<string, SparkDayEntry>,
   excludeNames: string[],
@@ -1134,7 +1183,7 @@ async function markAutoRunCompleted(accountName: string): Promise<void> {
   }
 }
 
-function resolveTimeGreeting(hour: number): string {
+export function resolveTimeGreeting(hour: number): string {
   if (hour < 5) {
     return '夜深了'
   }
@@ -1161,7 +1210,7 @@ function resolveTimeGreeting(hour: number): string {
 /**
  * 解析当天该对某个好友说的节日话术：生日优先，其次固定日期节日。
  */
-function resolveFestivalGreeting(friend: string): string {
+export function resolveFestivalGreeting(friend: string): string {
   const today = dayjs().tz('Asia/Shanghai').format('MM-DD')
   const birthdays = resolveJsonStringMap(SPARK_BIRTHDAYS_KEY)
 
@@ -1171,6 +1220,10 @@ function resolveFestivalGreeting(friend: string): string {
 
   return { ...BUILTIN_FESTIVALS, ...resolveJsonStringMap(SPARK_FESTIVALS_KEY) }[today] ?? ''
 }
+
+// 生日/节日表在同一轮任务里会被每个好友查询一次，环境文本不变时结果也不变。
+// 缓存键带上环境原文，测试或运行中改了环境变量会自然失效。
+const jsonStringMapCache = new Map<string, Record<string, string>>()
 
 /**
  * 读取形如 {"key":"value"} 的环境变量配置，非法内容只告警不中断任务。
@@ -1182,22 +1235,29 @@ function resolveJsonStringMap(key: string): Record<string, string> {
     return {}
   }
 
+  const cacheKey = `${key}\u0000${text}`
+  const cached = jsonStringMapCache.get(cacheKey)
+  if (cached) {
+    return cached
+  }
+
+  let parsed: Record<string, string> = {}
   try {
     const value = JSON.parse(text) as unknown
 
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-      return {}
+    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+      parsed = Object.fromEntries(
+        Object.entries(value as Record<string, unknown>).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string',
+        ),
+      )
     }
-
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).filter(
-        (entry): entry is [string, string] => typeof entry[1] === 'string',
-      ),
-    )
   } catch {
     console.error(`${key} 不是有效的 JSON 对象，已忽略`)
-    return {}
   }
+
+  jsonStringMapCache.set(cacheKey, parsed)
+  return parsed
 }
 
 /**
@@ -1255,11 +1315,12 @@ export async function scrapeSparkDays(
     // 滚到底后再读一次，接住最后一次懒加载出来的会话。
     collect(await withTimeout(readRows(), 30000, '读取火花列表超时').catch(() => []))
 
-    // 火花徽标比会话条目晚一步挂载，第一轮为空时静置后再试一次。
-    if (sparkDays.size === 0) {
-      await page.waitForTimeout(20000)
+    // 火花徽标比会话条目晚一步挂载。首轮为空时按退避间隔多次重试，抓到即返回，
+    // 比原来死等 20 秒再读一次更快,也更能容忍偶发的慢加载。累计等待与原来上限相当。
+    for (let attempt = 0; attempt < 4 && sparkDays.size === 0; attempt += 1) {
+      await page.waitForTimeout(5000)
       await scrollConversationList(page, 'top')
-      await page.waitForTimeout(500)
+      await page.waitForTimeout(400)
       collect(await withTimeout(readRows(), 30000, '读取火花列表超时').catch(() => []))
     }
 

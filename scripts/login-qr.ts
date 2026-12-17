@@ -175,6 +175,35 @@ const hasQrCandidate = () =>
     false,
   )
 
+/**
+ * 风控/验证码页双信号识别：DOM 侧看验证码 iframe 与危险文案，视觉侧看验证组件容器。
+ * 命中即返回可读原因，供主循环立即停止空转——机房 IP 触发的验证页不是二维码，继续截图无意义。
+ */
+const RISK_RE = /安全验证|滑块|行为验证|请完成验证|操作频繁|访问异常|环境异常/i
+
+const detectRiskPage = (): Promise<string | null> =>
+  withTimeout(
+    page.evaluate((reSource) => {
+      const re = new RegExp(reSource, 'i')
+      const body = (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 400)
+      const iframeHit = Array.from(document.querySelectorAll('iframe')).some((f) => {
+        const src = (f as HTMLIFrameElement).src || ''
+        return /captcha|verify|turnstile|recaptcha|secsdk|bd_ticket/i.test(src)
+      })
+      const widgetHit = Array.from(document.querySelectorAll('[id],[class]')).some((el) => {
+        const v = `${el.id} ${typeof el.className === 'string' ? el.className : ''}`.toLowerCase()
+        return /captcha|slider|slide-verify|geetest|bddrop|verifybar/.test(v)
+      })
+      const textMatch = body.match(re)
+      if (textMatch) return `「${textMatch[0]}」提示`
+      if (iframeHit) return '验证码 iframe'
+      if (widgetHit) return '验证组件'
+      return null
+    }, RISK_RE.source),
+    4000,
+    null,
+  )
+
 /** 定位二维码元素（canvas / class 含 qr 优先），用页面级 clip 截取高清图。 */
 async function captureQr(): Promise<string> {
   const cand = await withTimeout(
@@ -254,10 +283,22 @@ if (qrShown) {
   console.log('暂未检测到二维码，继续尝试刷新页面…\n')
 }
 
+const MAX_LOGIN_ROUNDS = 900
 let logged = false
 let lastCheck = 0
 
-for (let i = 0; i < 900 && !pageClosed; i += 1) {
+for (let i = 0; i < MAX_LOGIN_ROUNDS && !pageClosed; i += 1) {
+  // 先判风控页：命中说明是机房 IP 触发的验证，不是二维码，继续截图和轮询都没有意义。
+  const risk = await detectRiskPage()
+  if (risk) {
+    console.log(`\n⛔ 检测到风控验证页（${risk}）：当前网络多为机房 IP，抖音要求二次安全验证。`)
+    console.log('   自动脚本无法也不应绕过此验证。请改用本地登录态导入：')
+    console.log('   1) 在你本地浏览器登录抖音，用 Cookie-Editor 导出 JSON')
+    console.log(`   2) bun scripts/import-cookie.ts "${accountName}" <导出的JSON文件>`)
+    console.log('   3) bun scripts/verify-accounts.ts 确认登录态有效\n')
+    break
+  }
+
   await captureQr()
 
   // 登录 Cookie 是 httpOnly，document.cookie 读不到，必须从浏览器 Cookie 存储里检查。
@@ -334,22 +375,7 @@ if (logged) {
     value: c.value,
   }))
 
-  writeFileSync(cookieFile, JSON.stringify(exported, null, 2), { encoding: 'utf8', mode: 0o600 })
-
-  console.log('\n✅ 登录成功')
-  console.log(`   已保存 ${exported.length} 条 Cookie：${cookieFile}`)
-  console.log('\n下一步：')
-  console.log(
-    '   1. 如果还没配置账号，把账号名加入 accounts.json（或 .env 的 DOUYIN_ACCOUNTS），例如：',
-  )
-  console.log(`      ["${accountName}"]`)
-  console.log(
-    '      （只写账号名默认自动续火；完整字段示例见 accounts.example.json，或运行 bun run setup）',
-  )
-  console.log('   2. 运行 bun run doctor 检查环境与登录态')
-  console.log('   3. 运行 bun start 开始续火')
-
-  // 额外校验一次创作中心私信页是否可打开，方便排查设备信任问题。
+  // 自检前置：私信页渲染成功、且未命中风控/失效文案，才落盘，避免留下无效登录态。
   await page
     .goto('https://creator.douyin.com/creator-micro/data/following/chat', {
       waitUntil: 'domcontentloaded',
@@ -369,15 +395,40 @@ if (logged) {
     page.evaluate(() => ({
       title: document.title,
       rows: document.querySelectorAll('.conversationConversationItemwrapper').length,
+      body: (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 200),
     })),
     10000,
-    { title: '', rows: 0 },
+    { title: '', rows: 0, body: '' },
   )
-  console.log(`\n创作者中心私信页自检：标题「${check.title}」，会话列表 ${check.rows} 条`)
-  if (check.rows === 0) {
+  const riskOnCheck = await detectRiskPage()
+  const invalidOnCheck = /重新登录|登录已失效|页面暂时无法打开/.test(check.body)
+  console.log(
+    `\n创作者中心私信页自检：标题「${check.title}」，会话列表 ${check.rows} 条`,
+  )
+
+  if (riskOnCheck || invalidOnCheck) {
+    console.log(`⛔ 自检未通过（${riskOnCheck ?? '登录态失效'}），已放弃保存 Cookie。`)
+    console.log('   请改用本地登录态导入：bun scripts/import-cookie.ts "' + accountName + '" <cookie.json>')
+    process.exitCode = 1
+  } else {
+    if (check.rows === 0) {
+      console.log(
+        '⚠ 未渲染出会话列表：可能设备尚未被信任或页面加载较慢，可稍后用 bun run verify 复查',
+      )
+    }
+    writeFileSync(cookieFile, JSON.stringify(exported, null, 2), { encoding: 'utf8', mode: 0o600 })
+    console.log('\n✅ 登录成功')
+    console.log(`   已保存 ${exported.length} 条 Cookie：${cookieFile}`)
+    console.log('\n下一步：')
     console.log(
-      '⚠ 未渲染出会话列表：可能设备尚未被信任或页面加载较慢，可稍后用 bun run verify 复查',
+      '   1. 如果还没配置账号，把账号名加入 accounts.json（或 .env 的 DOUYIN_ACCOUNTS），例如：',
     )
+    console.log(`      ["${accountName}"]`)
+    console.log(
+      '      （只写账号名默认自动续火；完整字段示例见 accounts.example.json，或运行 bun run setup）',
+    )
+    console.log('   2. 运行 bun run doctor 检查环境与登录态')
+    console.log('   3. 运行 bun start 开始续火')
   }
 } else if (!pageClosed) {
   console.log('\n⏱ 等待扫码超时，请重新运行命令获取新的二维码')

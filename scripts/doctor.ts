@@ -153,18 +153,39 @@ for (const account of accounts) {
   if (hasCookieFile) {
     try {
       const text = readFileSync(cookieFile, 'utf8')
-      const cookies = JSON.parse(text) as Array<{ name?: string; value?: string }>
+      const cookies = JSON.parse(text) as Array<{
+        name?: string
+        value?: string
+        expirationDate?: number
+      }>
       const hasSession =
         Array.isArray(cookies) && cookies.some((c) => c.name === 'sessionid' && c.value)
       const ageDays = Math.floor((Date.now() - statSync(cookieFile).mtimeMs) / 86400000)
       if (hasSession) {
         report('ok', `Cookie 文件有效：${cookieFile}（${cookies.length} 条，${ageDays} 天前导出）`)
-        if (ageDays >= 14) {
-          report(
-            'warn',
-            'Cookie 已导出超过 14 天，可能即将过期',
-            `失效后重新登录：bun scripts/login-qr.ts "${name}"`,
-          )
+        // 优先读 Cookie 内真实过期时间；取最早过期的一条判断"最先失效"的临界点。
+        const expirations = cookies
+          .map((c) => c.expirationDate)
+          .filter((e): e is number => typeof e === 'number' && e > 0)
+        if (expirations.length > 0) {
+          const left = Math.floor((Math.min(...expirations) * 1000 - Date.now()) / 86400000)
+          const relogin = `重新获取登录态（本地扫码后 bun scripts/import-cookie.ts "${name}"，或 bun scripts/login-qr.ts "${name}"）`
+          if (left < 0) {
+            report('warn', `Cookie 已过期 ${-left} 天：${cookieFile}`, relogin)
+          } else if (left <= 3) {
+            report('warn', `Cookie 将在 ${left} 天内过期：${cookieFile}`, relogin)
+          } else if (left <= 7) {
+            report('warn', `Cookie 将在 ${left} 天内过期，建议提前更新：${cookieFile}`, relogin)
+          }
+        } else {
+          // 全是会话级 Cookie（无 expirationDate）：只能用文件导出时间兜底，并明确标注是估算。
+          if (ageDays >= 14) {
+            report(
+              'warn',
+              `Cookie 均为会话级（无过期时间），按导出时间估算已 ${ageDays} 天，可能即将失效`,
+              `重新获取登录态：bun scripts/import-cookie.ts "${name}" 或 bun scripts/login-qr.ts "${name}"`,
+            )
+          }
         }
       } else {
         report(

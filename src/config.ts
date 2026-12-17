@@ -12,32 +12,40 @@ export interface LoadedAccountsConfig {
 }
 
 /**
- * 去掉 JSON 中的 // 与 /* *\/ 注释并移除结尾多余的逗号。
- * 扫描时跳过字符串内部，避免误删 URL 里的 // 或消息模板中的内容。
+ * 单遍扫描：去掉 JSON 中的 // 与 /* *\/ 注释，并移除 } / ] 前多余的逗号。
+ *
+ * 原来先做「去注释」全串扫描、再做「去尾逗号」全串扫描，共两遍且逐字符拼接字符串。
+ * 这里合并为一次遍历、用数组缓冲结果；逗号及其后空白先暂存，只有确认下一个有效
+ * 字符是 } / ] 才丢弃逗号，从而与原来的两遍处理结果完全一致。扫描跳过字符串内部，
+ * 避免误删 URL 里的 // 或消息模板中的内容。
  */
 export function stripJsonComments(input: string): string {
-  const withoutComments = removeJsonComments(input)
-  return removeTrailingCommas(withoutComments)
-}
-
-function removeJsonComments(input: string): string {
-  let result = ''
+  const result: string[] = []
   let index = 0
   let inString = false
+  let pendingComma = false
+  let pendingText = ''
+
+  const flushComma = () => {
+    if (pendingComma) {
+      result.push(',', pendingText)
+      pendingComma = false
+      pendingText = ''
+    }
+  }
 
   while (index < input.length) {
     const char = input[index] ?? ''
     const next = input[index + 1]
 
     if (inString) {
-      result += char
-      if (char === '\\') {
-        if (next !== undefined) {
-          result += next
-          index += 2
-          continue
-        }
-      } else if (char === '"') {
+      result.push(char)
+      if (char === '\\' && next !== undefined) {
+        result.push(next)
+        index += 2
+        continue
+      }
+      if (char === '"') {
         inString = false
       }
       index += 1
@@ -45,8 +53,9 @@ function removeJsonComments(input: string): string {
     }
 
     if (char === '"') {
+      flushComma()
       inString = true
-      result += char
+      result.push(char)
       index += 1
       continue
     }
@@ -63,7 +72,11 @@ function removeJsonComments(input: string): string {
       index += 2
       while (index < input.length && !(input[index] === '*' && input[index + 1] === '/')) {
         if (input[index] === '\n') {
-          result += '\n'
+          if (pendingComma) {
+            pendingText += '\n'
+          } else {
+            result.push('\n')
+          }
         }
         index += 1
       }
@@ -71,67 +84,52 @@ function removeJsonComments(input: string): string {
       continue
     }
 
-    result += char
-    index += 1
-  }
-
-  return result
-}
-
-function removeTrailingCommas(input: string): string {
-  let result = ''
-  let index = 0
-  let inString = false
-
-  while (index < input.length) {
-    const char = input[index] ?? ''
-
-    if (inString) {
-      result += char
-      if (char === '\\') {
-        if (index + 1 < input.length) {
-          result += input[index + 1]
-          index += 2
-          continue
-        }
-      } else if (char === '"') {
-        inString = false
-      }
-      index += 1
-      continue
-    }
-
-    if (char === '"') {
-      inString = true
-      result += char
-      index += 1
-      continue
-    }
-
-    if (char === ',') {
-      let lookahead = index + 1
-      while (lookahead < input.length && /\s/.test(input[lookahead] ?? '')) {
-        lookahead += 1
-      }
-      if (input[lookahead] === '}' || input[lookahead] === ']') {
+    if (pendingComma) {
+      if (/\s/.test(char)) {
+        pendingText += char
         index += 1
         continue
       }
+      if (char === '}' || char === ']') {
+        // 尾逗号：丢弃逗号本身，但保留其后的空白（与原两遍处理一致）。
+        result.push(pendingText)
+        pendingComma = false
+        pendingText = ''
+        result.push(char)
+        index += 1
+        continue
+      }
+      flushComma()
     }
 
-    result += char
+    if (char === ',') {
+      pendingComma = true
+      pendingText = ''
+      index += 1
+      continue
+    }
+
+    result.push(char)
     index += 1
   }
 
-  return result
+  flushComma()
+  return result.join('')
 }
 
 /**
- * 宽松解析 JSON：兼容 BOM、注释和结尾逗号；失败时给出中文排查提示。
+ * 把「逗号/换行分隔的字符串」或「字符串数组」统一切分为去空白、去空项的名单。
+ * parseNameList 与账号名简写共用这一处，避免两套切分规则日后走偏。
  */
-export function parseJsonFlexible(value: string, sourceName: string): unknown {
-  const cleaned = stripJsonComments(value.replace(/^\uFEFF/, '')).trim()
+function splitNameList(value: string | string[]): string[] {
+  const items = typeof value === 'string' ? value.split(/[,，\n\r]+/) : value
+  return items.map((item) => item.trim()).filter(Boolean)
+}
 
+/**
+ * 解析已清理（去 BOM/注释/尾逗号）的 JSON 文本，统一中文排查提示。
+ */
+function parseCleanedJson(cleaned: string, sourceName: string): unknown {
   try {
     return JSON.parse(cleaned) as unknown
   } catch (error) {
@@ -145,21 +143,25 @@ export function parseJsonFlexible(value: string, sourceName: string): unknown {
 }
 
 /**
+ * 宽松解析 JSON：兼容 BOM、注释和结尾逗号；失败时给出中文排查提示。
+ */
+export function parseJsonFlexible(value: string, sourceName: string): unknown {
+  return parseCleanedJson(stripJsonComments(value.replace(/^\uFEFF/, '')).trim(), sourceName)
+}
+
+/**
  * 解析好友名单：既支持 JSON 字符串数组，也支持用逗号/换行分隔的字符串，减少 .env 转义负担。
  */
 export function parseNameList(value: unknown, sourceName: string): string[] {
   if (typeof value === 'string') {
-    return value
-      .split(/[,，\n\r]+/)
-      .map((item) => item.trim())
-      .filter(Boolean)
+    return splitNameList(value)
   }
 
   if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
     throw new Error(`${sourceName} 必须是字符串数组，或逗号分隔的字符串`)
   }
 
-  return (value as string[]).map((item) => item.trim()).filter(Boolean)
+  return splitNameList(value as string[])
 }
 
 function isPlainObject(value: unknown): value is RawAccountConfig {
@@ -167,10 +169,7 @@ function isPlainObject(value: unknown): value is RawAccountConfig {
 }
 
 function splitAccountNames(text: string): string[] {
-  return text
-    .split(/[,，\n\r]+/)
-    .map((item) => item.trim())
-    .filter(Boolean)
+  return splitNameList(text)
 }
 
 /**
@@ -227,13 +226,14 @@ export function parseAccountsEnvText(
   text: string,
   sourceName = 'DOUYIN_ACCOUNTS',
 ): RawAccountConfig[] {
-  const withoutComments = removeJsonComments(text).trim()
+  // 清理一次，结果同时用于判断开头和两种解析分支，避免重复扫描。
+  const cleaned = stripJsonComments(text.replace(/^\uFEFF/, '')).trim()
 
-  if (withoutComments.startsWith('[') || withoutComments.startsWith('{')) {
-    return normalizeAccountList(parseJsonFlexible(text, sourceName), sourceName)
+  if (cleaned.startsWith('[') || cleaned.startsWith('{')) {
+    return normalizeAccountList(parseCleanedJson(cleaned, sourceName), sourceName)
   }
 
-  return normalizeAccountList(splitAccountNames(withoutComments), sourceName)
+  return normalizeAccountList(splitAccountNames(cleaned), sourceName)
 }
 
 /**
