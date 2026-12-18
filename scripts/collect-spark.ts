@@ -4,7 +4,7 @@ import 'dotenv/config'
 import { chromium } from 'playwright'
 import { existsSync } from 'node:fs'
 import { resolveDefaultAccountName } from '../src/config'
-import { browserConfigFromEnv, toLaunchOptions } from '../src/browser'
+import { launchOptionsFromEnv } from '../src/browser'
 import { recordSparkDays, scrapeSparkDays } from '../src/main'
 
 const accountName = process.argv[2]?.trim() || resolveDefaultAccountName()
@@ -13,7 +13,7 @@ const profileDir =
   process.env.DOUYIN_PROFILE_DIR ||
   (existsSync(ownProfile) ? ownProfile : existsSync('.profile') ? '.profile' : ownProfile)
 
-const ctx = await chromium.launchPersistentContext(profileDir, toLaunchOptions(browserConfigFromEnv()))
+const ctx = await chromium.launchPersistentContext(profileDir, launchOptionsFromEnv())
 const page = ctx.pages()[0] ?? (await ctx.newPage())
 
 try {

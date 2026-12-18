@@ -20,6 +20,7 @@ import utc from 'dayjs/plugin/utc'
 import timezone from 'dayjs/plugin/timezone'
 import { loadAccountsConfig, parseJsonFlexible, parseNameList } from './config'
 import { browserConfigFromEnv, toLaunchOptions } from './browser'
+import { withTimeout } from './async'
 import type { DouyinCookie, SameSite } from './types/douyin-cookie'
 import type { Yiyan } from './types/yiyan'
 
@@ -49,6 +50,12 @@ const CONVERSATION_RETRY_INTERVAL = 2000
 // 发送消息后等待输入框清空（消息真正离开输入框）的轮询上限，避免按了 Enter 却没发出去仍记为已发送。
 const SEND_VERIFY_TIMEOUT = 5000
 const SEND_VERIFY_INTERVAL = 200
+// 会话列表静置：最多等 20 秒，但火花徽标数量连续稳定就不再空等。
+const SETTLE_POLL_INTERVAL = 2000
+const SETTLE_MAX_WAIT = 20000
+const SETTLE_STABLE_SAMPLES = 3
+// 虚拟滚动：连续若干轮没有抓到新火花会话即提前停止，避免长列表滚满 25 轮。
+const SCROLL_STABLE_ROUNDS = 3
 const SENT_STATE_DIRECTORY = '.state'
 const SPARK_HISTORY_DIRECTORY = 'data'
 const SPARK_HISTORY_DB = `${SPARK_HISTORY_DIRECTORY}/spark.db`
@@ -582,10 +589,32 @@ async function waitForChatListReady(page: Page, accountName: string): Promise<vo
  * 这里等列表项数量连续稳定一段时间再抓取，避免漏掉大部分好友。
  */
 async function waitForChatListSettled(page: Page, accountName: string): Promise<void> {
-  // 抖音的会话列表在加载后需要一段"无人打扰"的静置时间才会挂上火花徽标；
-  // 频繁的 locator 轮询反而会打断这个过程，所以这里只做纯等待。
-  await page.waitForTimeout(20000)
-  console.log(`[${accountName}] 会话列表已静置 20 秒，开始抓取`)
+  // 抖音的会话列表加载后需要一段"无人打扰"的时间才会挂上火花徽标，
+  // 频繁 locator 操作会打断挂载。这里用 page.evaluate 只读计数（不触发可操作性检查），
+  // 徽标数量连续稳定就提前返回，避免固定空等 20 秒；始终保留 20 秒上限兜底慢加载。
+  const deadline = Date.now() + SETTLE_MAX_WAIT
+  const samples: number[] = []
+  let stableAt = 0
+
+  while (Date.now() < deadline) {
+    await page.waitForTimeout(SETTLE_POLL_INTERVAL)
+    const count = await page
+      .evaluate(() => document.querySelectorAll('[class*="streakstreakcontainer" i]').length)
+      .catch(() => 0)
+    samples.push(count)
+    // 徽标数必须 >0 才算稳定：一直为 0 说明还没挂载，继续等到 20 秒上限兜底。
+    if (hasStableTail(samples, SETTLE_STABLE_SAMPLES, 1)) {
+      stableAt = count
+      break
+    }
+  }
+
+  const waited = Math.round((Date.now() - (deadline - SETTLE_MAX_WAIT)) / 1000)
+  console.log(
+    stableAt > 0
+      ? `[${accountName}] 火花徽标已稳定（${stableAt} 个），静置 ${waited} 秒后开始抓取`
+      : `[${accountName}] 火花徽标未在静置期内出现，等待 ${waited} 秒后按现状抓取`,
+  )
 }
 
 /**
@@ -755,9 +784,8 @@ async function findConversationIndex(page: Page, targetName: string): Promise<nu
   const readTitles = () =>
     page
       .evaluate(() =>
-        Array.from(document.querySelectorAll('.conversationConversationItemwrapper')).map(
-          (item) =>
-            (item.querySelector('.conversationConversationItemtitle')?.textContent ?? '').trim(),
+        Array.from(document.querySelectorAll('.conversationConversationItemwrapper')).map((item) =>
+          (item.querySelector('.conversationConversationItemtitle')?.textContent ?? '').trim(),
         ),
       )
       .catch(() => [] as string[])
@@ -901,10 +929,36 @@ export function isEditorCleared(editorText: string): boolean {
 }
 
 /**
+ * 判断一串采样值的尾部是否连续 required 次保持同一值。
+ * 用于会话列表静置判定与虚拟滚动提前停止，避免固定死等。
+ * minValue 用于排除"未就绪"的默认值（如火花朵数为 0），默认不限制。
+ * 导出供单测。
+ */
+export function hasStableTail(
+  samples: number[],
+  required: number,
+  minValue: number = Number.NEGATIVE_INFINITY,
+): boolean {
+  if (required <= 0 || samples.length < required) {
+    return false
+  }
+  const tail = samples.slice(-required)
+  const last = tail[tail.length - 1]!
+  if (last < minValue) {
+    return false
+  }
+  return tail.every((value) => value === last)
+}
+
+/**
  * 按 Enter 后轮询等待消息离开输入框：编辑器清空视为发送成功。
  * 超时返回 false，外层据此不把该好友记为"已发送"，交给后续窗口重试。
  */
-async function waitMessageSent(editorInput: Locator, accountName: string, targetName: string): Promise<boolean> {
+async function waitMessageSent(
+  editorInput: Locator,
+  accountName: string,
+  targetName: string,
+): Promise<boolean> {
   const deadline = Date.now() + SEND_VERIFY_TIMEOUT
   while (Date.now() < deadline) {
     const text = await editorInput.textContent().catch(() => null)
@@ -1258,12 +1312,18 @@ export async function scrapeSparkDays(
     await scrollConversationList(page, 'top')
     await page.waitForTimeout(500)
 
+    let settledRounds = 0
     for (let round = 0; round < 25; round += 1) {
+      const before = sparkDays.size
       collect(await withTimeout(readRows(), 30000, '读取火花列表超时').catch(() => []))
       const moved = await scrollConversationList(page, 'down')
       await page.waitForTimeout(900)
 
-      if (!moved) {
+      // 连续若干轮没抓到新会话就提前停：长列表不必滚满 25 轮，
+      // 短列表仍在 !moved 时立即结束。两条规则取先满足者。
+      // size 仍为 0 时说明徽标还没挂载，继续滚动找；只有抓到会话后才判断"连续无新增"。
+      settledRounds = sparkDays.size > 0 && sparkDays.size === before ? settledRounds + 1 : 0
+      if (!moved || settledRounds >= SCROLL_STABLE_ROUNDS) {
         break
       }
     }
@@ -1291,24 +1351,6 @@ export async function scrapeSparkDays(
 /**
  * 给可能卡死的 Playwright 调用加超时；计时器不会阻止进程退出。
  */
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label}（${Math.round(ms / 1000)} 秒）`)), ms)
-    timer.unref?.()
-
-    promise.then(
-      (value) => {
-        clearTimeout(timer)
-        resolve(value)
-      },
-      (error) => {
-        clearTimeout(timer)
-        reject(error)
-      },
-    )
-  })
-}
-
 /**
  * 火花徽标是抖音按会话随机下发的，偶尔整场都不渲染。
  * 这种情况下退回最近 7 天出现过的火花好友，避免当天续火中断。

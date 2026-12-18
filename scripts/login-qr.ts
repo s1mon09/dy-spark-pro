@@ -10,12 +10,22 @@
 import 'dotenv/config'
 import { chromium } from 'playwright'
 import { createServer, type Server } from 'node:http'
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { loadAccountsConfig } from '../src/config'
 import { normalizePlaywrightCookies } from '../src/cookie-format'
-import { browserConfigFromEnv, toLaunchOptions } from '../src/browser'
+import { launchOptionsFromEnv } from '../src/browser'
+import { withTimeoutFallback } from '../src/async'
+import {
+  RISK_IFRAME_SOURCE,
+  RISK_TEXT_SOURCE,
+  RISK_WIDGET_SOURCE,
+  describeRiskSignals,
+  shouldCaptureQr,
+  type RiskSignals,
+} from '../src/login-risk'
 
 function resolveAccountName(): string {
   const fromArg = process.argv[2]?.trim()
@@ -80,6 +90,8 @@ interface LoginStatus {
   message: string
   account: string
   updatedAt: number
+  /** 二维码图片版本号：服务端每截到一张新图就 +1，前端据此刷新，避免定时盲目重载闪烁。 */
+  qrVersion: number
 }
 
 const status: LoginStatus = {
@@ -87,6 +99,7 @@ const status: LoginStatus = {
   message: '正在打开抖音登录页…',
   account: accountName,
   updatedAt: Date.now(),
+  qrVersion: 0,
 }
 const setStatus = (phase: LoginPhase, message: string) => {
   status.phase = phase
@@ -150,9 +163,27 @@ const pageHtml = `<!doctype html>
   .steps .n { display:inline-flex; width:18px;height:18px;border-radius:50%;background:var(--accent);
     color:#fff;font-size:11px;align-items:center;justify-content:center;margin-right:6px; }
   .foot { font-size:11px; color:var(--sub); margin-top:14px; }
+  /* 顶部：二维码新鲜度进度条，随截图版本重置，提示当前二维码有多新 */
+  .fresh { height:3px; width:100%; background:var(--line); border-radius:3px; overflow:hidden;
+    margin:-6px 0 16px; }
+  .fresh i { display:block; height:100%; width:0; background:linear-gradient(90deg,var(--accent),#ff8aa8);
+    border-radius:3px; transition:width .5s linear; }
+  .badge { display:inline-flex; align-items:center; gap:6px; padding:5px 12px; border-radius:999px;
+    background:rgba(254,44,85,.08); color:var(--accent); font-size:12px; font-weight:600; margin-bottom:10px; }
+  .badge .ic { font-size:13px; }
+  @media (max-width:380px) {
+    .card { padding:22px 16px 18px; border-radius:16px; }
+    .qrbox img { width:220px; }
+    .steps { padding:12px; font-size:12px; }
+  }
+  @media (max-height:700px) {
+    .steps { display:none; }
+    .card { padding:18px; }
+  }
 </style></head>
 <body>
 <div class="card" id="card">
+  <div class="fresh" title="二维码新鲜度"><i id="freshBar"></i></div>
   <div class="logo">抖</div>
   <h1>抖音扫码登录</h1>
   <div class="acct">账号：${accountName}</div>
@@ -164,6 +195,7 @@ const pageHtml = `<!doctype html>
     </div>
   </div>
   <div class="status" id="statusRow"><span class="dot"></span><span id="msg">正在初始化…</span></div>
+  <div class="badge" id="qrfresh"><span class="ic">🔄</span><span id="qrfreshTxt">二维码准备中</span></div>
   <div class="hint" id="hint">请在手机上完成确认</div>
   <div class="steps">
     <div><span class="n">1</span><b>打开抖音 App</b>，点击右上角「＋」→「扫一扫」</div>
@@ -178,8 +210,10 @@ const pageHtml = `<!doctype html>
       qr=document.getElementById('qr'), msg=document.getElementById('msg'),
       hint=document.getElementById('hint'), statusRow=document.getElementById('statusRow'),
       ovBig=document.getElementById('ovBig'), ovSmall=document.getElementById('ovSmall'),
-      foot=document.getElementById('foot');
-  var lastPhase='', lastQr=0, start=Date.now();
+      foot=document.getElementById('foot'), freshBar=document.getElementById('freshBar'),
+      qrfresh=document.getElementById('qrfresh'), qrfreshTxt=document.getElementById('qrfreshTxt');
+  var lastPhase='', lastQrVersion=-1, qrLoading=false, statusQrVersion=0, start=Date.now(),
+      qrShownAt=Date.now(), QR_LIFETIME=25000;
   var COPY={
     starting:['正在准备二维码…','马上就好，请稍候',''],
     waiting:['等待扫码','请用抖音 App 扫一扫上方二维码','waiting'],
@@ -191,6 +225,7 @@ const pageHtml = `<!doctype html>
     timeout:['等待超时','请回到终端重新运行获取新二维码','err']
   };
   function tick(){ return Math.floor((Date.now()-start)/1000); }
+  function isFinal(p){ return p==='success'||p==='timeout'||p==='failed'||p==='risk'; }
   function apply(s){
     var c=COPY[s.phase]||COPY.starting;
     if(s.phase!==lastPhase){
@@ -198,28 +233,53 @@ const pageHtml = `<!doctype html>
       qrbox.className='qrbox'+(c[2]==='risk'||c[2]==='err'?' mask':'');
       msg.textContent=c[0]; hint.textContent=c[1];
       ovBig.textContent=c[0]; ovSmall.textContent=c[1];
-      foot.textContent='状态实时同步 · 已等待 '+tick()+' 秒';
       lastPhase=s.phase;
-    } else {
-      foot.textContent='状态实时同步 · 已等待 '+tick()+' 秒';
     }
+    foot.textContent='状态实时同步 · 已等待 '+tick()+' 秒';
     if(s.message && s.message!==c[0]) hint.textContent=s.message;
   }
-  function loadQr(){ qr.src='/qr.png?t='+Date.now(); lastQr=Date.now(); }
+  // 二维码新鲜度：距上次换图越久，进度条越满；超过有效期提示即将自动刷新。
+  function renderFresh(){
+    if(isFinal(lastPhase)){
+      freshBar.style.width='100%';
+      qrfresh.style.display='none';
+      return;
+    }
+    var age=Date.now()-qrShownAt;
+    var pct=Math.min(100, Math.round(age/QR_LIFETIME*100));
+    freshBar.style.width=pct+'%';
+    var left=Math.max(0, Math.ceil((QR_LIFETIME-age)/1000));
+    qrfreshTxt.textContent = left>0 ? ('二维码 '+left+' 秒后刷新') : '正在获取新二维码…';
+  }
+  // 仅在服务端截图版本号变化时刷新：先用离屏 Image 预加载完成，再替换 src，
+  // 避免每 3 秒盲目重载导致二维码闪烁或短暂破图。
+  function loadQr(){
+    if(qrLoading) return;
+    qrLoading=true;
+    var pre=new Image();
+    pre.onload=function(){
+      qr.src=pre.src; lastQrVersion=statusQrVersion; qrShownAt=Date.now(); qrLoading=false;
+      renderFresh();
+    };
+    pre.onerror=function(){ qrLoading=false; };
+    pre.src='/qr.png?v='+statusQrVersion+'&t='+Date.now();
+  }
   function poll(){
     fetch('/status',{cache:'no-store'}).then(function(r){return r.json();}).then(function(s){
       apply(s);
-      if(s.phase==='success'||s.phase==='timeout'||s.phase==='failed'||s.phase==='risk'){
-        if(s.updatedAt && s.updatedAt!==lastQr){ /* 终态停止刷码由下方判断 */ }
-      }
+      statusQrVersion=s.qrVersion||0;
+      if(!isFinal(s.phase) && statusQrVersion!==lastQrVersion) loadQr();
     }).catch(function(){});
   }
   loadQr(); poll();
-  setInterval(poll,1500);
-  setInterval(function(){
-    if(lastPhase==='success'||lastPhase==='timeout'||lastPhase==='failed'||lastPhase==='risk') return;
-    loadQr();
-  },3000);
+  var timer=setInterval(function(){
+    poll();
+    if(lastPhase && isFinal(lastPhase)) clearInterval(timer);
+  },1500);
+  var freshTimer=setInterval(function(){
+    renderFresh();
+    if(lastPhase && isFinal(lastPhase)) clearInterval(freshTimer);
+  },500);
 })();
 </script>
 </body></html>`
@@ -268,9 +328,7 @@ if (port > 0) {
 
 // 扫码必须在有头窗口里渲染二维码，因此强制有头；通道/反自动化参数与运行时共享同一套策略。
 // 无图形界面时仍需 xvfb-run（脚本开头已提示），auto 模式在这里不改变"强制有头"的语义。
-const loginLaunch = toLaunchOptions(
-  browserConfigFromEnv({ forceHeaded: true, windowSize: '1280,900' }),
-)
+const loginLaunch = launchOptionsFromEnv({ forceHeaded: true, windowSize: '1280,900' })
 const ctx = await chromium.launchPersistentContext(profileDir, {
   ...loginLaunch,
   viewport: { width: 1280, height: 900 },
@@ -286,14 +344,8 @@ process.on('SIGINT', () => {
   qrServer?.close()
 })
 
-const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
-  Promise.race([
-    promise.catch(() => fallback),
-    new Promise<T>((r) => setTimeout(() => r(fallback), ms)),
-  ])
-
 const clickLogin = () =>
-  withTimeout(
+  withTimeoutFallback(
     page.evaluate(() => {
       const els = Array.from(document.querySelectorAll('button,div,span,a'))
       const target = els.find((el) =>
@@ -310,7 +362,7 @@ const clickLogin = () =>
   )
 
 const hasQrCandidate = () =>
-  withTimeout(
+  withTimeoutFallback(
     page.evaluate(() => {
       const all = Array.from(
         document.querySelectorAll('canvas, img, [class*="qr"], [class*="Qr"], [class*="QR"]'),
@@ -333,35 +385,37 @@ const hasQrCandidate = () =>
 /**
  * 风控/验证码页双信号识别：DOM 侧看验证码 iframe 与危险文案，视觉侧看验证组件容器。
  * 命中即返回可读原因，供主循环立即停止空转——机房 IP 触发的验证页不是二维码，继续截图无意义。
+ * evaluate 只采集信号，判定与文案交给可单测的 describeRiskSignals。
  */
-const RISK_RE = /安全验证|滑块|行为验证|请完成验证|操作频繁|访问异常|环境异常/i
-
 const detectRiskPage = (): Promise<string | null> =>
-  withTimeout(
-    page.evaluate((reSource) => {
-      const re = new RegExp(reSource, 'i')
-      const body = (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 400)
-      const iframeHit = Array.from(document.querySelectorAll('iframe')).some((f) => {
-        const src = (f as HTMLIFrameElement).src || ''
-        return /captcha|verify|turnstile|recaptcha|secsdk|bd_ticket/i.test(src)
-      })
-      const widgetHit = Array.from(document.querySelectorAll('[id],[class]')).some((el) => {
-        const v = `${el.id} ${typeof el.className === 'string' ? el.className : ''}`.toLowerCase()
-        return /captcha|slider|slide-verify|geetest|bddrop|verifybar/.test(v)
-      })
-      const textMatch = body.match(re)
-      if (textMatch) return `「${textMatch[0]}」提示`
-      if (iframeHit) return '验证码 iframe'
-      if (widgetHit) return '验证组件'
-      return null
-    }, RISK_RE.source),
+  withTimeoutFallback(
+    page
+      .evaluate(
+        (sources): RiskSignals => {
+          const re = new RegExp(sources.text, 'i')
+          const iframeRe = new RegExp(sources.iframe, 'i')
+          const widgetRe = new RegExp(sources.widget, 'i')
+          const body = (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 400)
+          const iframeHit = Array.from(document.querySelectorAll('iframe')).some((f) =>
+            iframeRe.test((f as HTMLIFrameElement).src || ''),
+          )
+          const widgetHit = Array.from(document.querySelectorAll('[id],[class]')).some((el) => {
+            const v =
+              `${el.id} ${typeof el.className === 'string' ? el.className : ''}`.toLowerCase()
+            return widgetRe.test(v)
+          })
+          return { textMatch: body.match(re)?.[0] ?? null, iframeHit, widgetHit }
+        },
+        { text: RISK_TEXT_SOURCE, iframe: RISK_IFRAME_SOURCE, widget: RISK_WIDGET_SOURCE },
+      )
+      .then(describeRiskSignals),
     4000,
     null,
   )
 
 /** 定位二维码元素（canvas / class 含 qr 优先），用页面级 clip 截取高清图。 */
 async function captureQr(): Promise<string> {
-  const cand = await withTimeout(
+  const cand = await withTimeoutFallback(
     page.evaluate(() => {
       const all = Array.from(
         document.querySelectorAll('canvas, img, [class*="qr"], [class*="Qr"], [class*="QR"]'),
@@ -400,7 +454,7 @@ async function captureQr(): Promise<string> {
   )
 
   if (cand && cand.w >= 80) {
-    await withTimeout(
+    await withTimeoutFallback(
       page.screenshot({
         path: qrFile,
         clip: { x: Math.max(0, cand.x), y: Math.max(0, cand.y), width: cand.w, height: cand.h },
@@ -411,7 +465,7 @@ async function captureQr(): Promise<string> {
     return `裁剪 ${Math.round(cand.w)}px ${cand.desc}`
   }
 
-  await withTimeout(page.screenshot({ path: qrFile }), 10000, undefined)
+  await withTimeoutFallback(page.screenshot({ path: qrFile }), 10000, undefined)
   return '整页'
 }
 
@@ -441,13 +495,28 @@ if (qrShown) {
 }
 
 const MAX_LOGIN_ROUNDS = 900
+// 二维码约 25 秒才失效，每轮（2.5 秒）截图无意义；节流到约每 8 秒一次。
+const QR_CAPTURE_INTERVAL = 8000
 let logged = false
 let riskAborted = false
 let lastCheck = 0
+let lastCaptureAt = 0
+// 上一次落盘二维码图片的摘要：内容未变（仍是同一张二维码）就不递增版本，
+// 避免前端每 8 秒无意义地重载同一张图并重置倒计时。
+let lastQrDigest = ''
 
 for (let i = 0; i < MAX_LOGIN_ROUNDS && !pageClosed; i += 1) {
-  // 先判风控页：命中说明是机房 IP 触发的验证，不是二维码，继续截图和轮询都没有意义。
-  const risk = await detectRiskPage()
+  // 风控探测与 Cookie 检查互不依赖，并行发出，缩短每轮空转时间；
+  // 两者都是探测型调用，失败用兜底值，不中断循环。
+  const [risk, isLogged] = await Promise.all([
+    detectRiskPage(),
+    // 登录 Cookie 是 httpOnly，document.cookie 读不到，必须从浏览器 Cookie 存储里检查。
+    withTimeoutFallback(
+      ctx.cookies().then((cookies) => cookies.some((c) => c.name === 'sessionid' && c.value)),
+      6000,
+      false,
+    ),
+  ])
   if (risk) {
     riskAborted = true
     setStatus('risk', `检测到安全验证（${risk}）：机房 IP 触发风控，脚本已停止`)
@@ -458,30 +527,37 @@ for (let i = 0; i < MAX_LOGIN_ROUNDS && !pageClosed; i += 1) {
     console.log('   3) bun scripts/verify-accounts.ts 确认登录态有效\n')
     break
   }
-
-  await captureQr()
-
-  // 登录 Cookie 是 httpOnly，document.cookie 读不到，必须从浏览器 Cookie 存储里检查。
-  const isLogged = await withTimeout(
-    ctx.cookies().then((cookies) => cookies.some((c) => c.name === 'sessionid' && c.value)),
-    6000,
-    false,
-  )
   if (isLogged) {
     logged = true
     setStatus('checking', '已检测到扫码成功，正在校验登录态…')
     break
   }
 
+  if (shouldCaptureQr(Date.now(), lastCaptureAt, QR_CAPTURE_INTERVAL)) {
+    await captureQr()
+    lastCaptureAt = Date.now()
+    // 只有图片内容真的变化（抖音换了新二维码）才递增版本号通知前端刷新，
+    // 同一张二维码重复截图不再触发前端重载与倒计时重置。
+    try {
+      const digest = createHash('sha1').update(readFileSync(qrFile)).digest('hex')
+      if (digest !== lastQrDigest) {
+        lastQrDigest = digest
+        status.qrVersion += 1
+      }
+    } catch {
+      // 图片尚未落盘或读取失败：跳过本次版本更新，下个节流周期再试。
+    }
+  }
+
   if (Date.now() - lastCheck > 20000) {
-    const text = await withTimeout(
+    const text = await withTimeoutFallback(
       page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 200)),
       4000,
       '',
     )
 
     if (/已失效|已过期|点击刷新|重新获取/.test(text)) {
-      const refreshed = await withTimeout(
+      const refreshed = await withTimeoutFallback(
         page.evaluate(() => {
           const els = Array.from(document.querySelectorAll('button,div,span,a,p'))
           const target = els.find((el) =>
@@ -524,7 +600,7 @@ if (logged) {
       timeout: 120000,
     })
     .catch(() => {})
-  await withTimeout(
+  await withTimeoutFallback(
     page
       .locator('.conversationConversationItemwrapper')
       .first()
@@ -533,7 +609,7 @@ if (logged) {
     50000,
     undefined,
   )
-  const check = await withTimeout(
+  const check = await withTimeoutFallback(
     page.evaluate(() => ({
       title: document.title,
       rows: document.querySelectorAll('.conversationConversationItemwrapper').length,
@@ -544,14 +620,17 @@ if (logged) {
   )
   const riskOnCheck = await detectRiskPage()
   const invalidOnCheck = /重新登录|登录已失效|页面暂时无法打开/.test(check.body)
-  console.log(
-    `\n创作者中心私信页自检：标题「${check.title}」，会话列表 ${check.rows} 条`,
-  )
+  console.log(`\n创作者中心私信页自检：标题「${check.title}」，会话列表 ${check.rows} 条`)
 
   if (riskOnCheck || invalidOnCheck) {
-    setStatus('failed', `登录态校验未通过（${riskOnCheck ?? '登录态失效'}），请改用本地 Cookie 导入`)
+    setStatus(
+      'failed',
+      `登录态校验未通过（${riskOnCheck ?? '登录态失效'}），请改用本地 Cookie 导入`,
+    )
     console.log(`⛔ 自检未通过（${riskOnCheck ?? '登录态失效'}），已放弃保存 Cookie。`)
-    console.log('   请改用本地登录态导入：bun scripts/import-cookie.ts "' + accountName + '" <cookie.json>')
+    console.log(
+      '   请改用本地登录态导入：bun scripts/import-cookie.ts "' + accountName + '" <cookie.json>',
+    )
     process.exitCode = 1
   } else {
     if (check.rows === 0) {

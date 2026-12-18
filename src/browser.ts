@@ -46,7 +46,7 @@ export function resolveHeadlessMode(
   const mode = value?.trim().toLowerCase()
   if (mode === 'false') return false
   if (mode === 'auto') {
-    const platform = env.platform ?? (globalThis.process?.platform ?? '')
+    const platform = env.platform ?? globalThis.process?.platform ?? ''
     const hasDisplay = Boolean(env.DISPLAY)
     return !(platform === 'linux' ? hasDisplay : true)
   }
@@ -82,7 +82,9 @@ export interface BrowserLaunchConfig {
  * 生成统一的浏览器启动配置。
  * 自定义 browserPath 优先于 channel（Playwright 不允许两者同时指定）。
  */
-export function buildBrowserLaunchConfig(input: BrowserLaunchConfigInput = {}): BrowserLaunchConfig {
+export function buildBrowserLaunchConfig(
+  input: BrowserLaunchConfigInput = {},
+): BrowserLaunchConfig {
   const channel = resolveBrowserChannel(input.browser)
   const executablePath = input.browserPath?.trim() || undefined
   const headless = input.forceHeaded
@@ -98,7 +100,9 @@ export function buildBrowserLaunchConfig(input: BrowserLaunchConfigInput = {}): 
 }
 
 /** 从进程环境变量构建配置，供各入口脚本直接调用。 */
-export function browserConfigFromEnv(overrides: Partial<BrowserLaunchConfigInput> = {}): BrowserLaunchConfig {
+export function browserConfigFromEnv(
+  overrides: Partial<BrowserLaunchConfigInput> = {},
+): BrowserLaunchConfig {
   const env = globalThis.process?.env ?? {}
   return buildBrowserLaunchConfig({
     browser: env.PLAYWRIGHT_BROWSER,
@@ -106,7 +110,7 @@ export function browserConfigFromEnv(overrides: Partial<BrowserLaunchConfigInput
     headless: env.PLAYWRIGHT_HEADLESS,
     windowSize: env.PLAYWRIGHT_WINDOW_SIZE,
     display: env.DISPLAY,
-    platform: env.platform ?? (globalThis.process?.platform ?? ''),
+    platform: env.platform ?? globalThis.process?.platform ?? '',
     ...overrides,
   })
 }
@@ -120,4 +124,14 @@ export function toLaunchOptions(config: BrowserLaunchConfig): LaunchOptions {
       : { channel: config.channel }),
     args: config.args,
   }
+}
+
+/**
+ * 从进程环境变量直接生成启动选项：等价于 toLaunchOptions(browserConfigFromEnv())。
+ * 各入口脚本统一走这里，避免两函数调用样板散落多处、日后漏改其中一处。
+ */
+export function launchOptionsFromEnv(
+  overrides: Partial<BrowserLaunchConfigInput> = {},
+): LaunchOptions {
+  return toLaunchOptions(browserConfigFromEnv(overrides))
 }

@@ -5,7 +5,8 @@ import { chromium } from 'playwright'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadAccountsConfig } from '../src/config'
-import { browserConfigFromEnv, toLaunchOptions } from '../src/browser'
+import { launchOptionsFromEnv } from '../src/browser'
+import { toAddCookiesInput } from '../src/cookie-format'
 
 interface AccountInput {
   name: string
@@ -49,32 +50,9 @@ const accounts: AccountInput[] = (() => {
   return [account]
 })()
 
-const toPlaywrightCookies = (cookies: any[]) =>
-  cookies.flatMap((c) => {
-    if (!c || typeof c.name !== 'string' || typeof c.value !== 'string') return []
-    const sameSite =
-      c.sameSite === 'no_restriction' || c.sameSite === 'None'
-        ? 'None'
-        : c.sameSite === 'strict' || c.sameSite === 'Strict'
-          ? 'Strict'
-          : 'Lax'
-    return [
-      {
-        name: c.name as string,
-        value: c.value as string,
-        domain: c.domain as string,
-        path: (c.path as string) || '/',
-        httpOnly: Boolean(c.httpOnly),
-        secure: Boolean(c.secure),
-        sameSite: sameSite as 'None' | 'Strict' | 'Lax',
-        ...(c.expirationDate ? { expires: Math.floor(c.expirationDate) } : {}),
-      },
-    ]
-  })
-
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
-const launchOptions = toLaunchOptions(browserConfigFromEnv())
+const launchOptions = launchOptionsFromEnv()
 
 async function checkAccount(account: AccountInput): Promise<{ ok: boolean; detail: string }> {
   let context: any
@@ -100,7 +78,7 @@ async function checkAccount(account: AccountInput): Promise<{ ok: boolean; detai
       }
       browser = await chromium.launch({ ...launchOptions, headless: true })
       context = await browser.newContext()
-      await context.addCookies(toPlaywrightCookies(rawCookies))
+      await context.addCookies(toAddCookiesInput(rawCookies))
     }
 
     const page = context.pages?.()[0] || (await context.newPage())

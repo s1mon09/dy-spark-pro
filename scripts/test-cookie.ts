@@ -5,7 +5,7 @@ import { chromium } from 'playwright'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveDefaultAccountName } from '../src/config'
-import { browserConfigFromEnv, toLaunchOptions } from '../src/browser'
+import { launchOptionsFromEnv } from '../src/browser'
 
 const file = process.argv[2] || join('data', 'cookies', `${resolveDefaultAccountName()}.json`)
 const rawCookies = JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, any>>
@@ -33,7 +33,7 @@ const cookies = rawCookies.flatMap((c) => {
   ]
 })
 
-const browser = await chromium.launch(toLaunchOptions(browserConfigFromEnv()))
+const browser = await chromium.launch(launchOptionsFromEnv())
 
 try {
   const context = await browser.newContext()

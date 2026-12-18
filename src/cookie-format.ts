@@ -82,8 +82,51 @@ export interface PlaywrightCookieInput {
   value: string
 }
 
+/** addCookies 可接受的 Playwright Cookie 形状（反向映射输出）。 */
+export interface AddCookiesInput {
+  name: string
+  value: string
+  domain: string
+  path: string
+  httpOnly: boolean
+  secure: boolean
+  sameSite: 'None' | 'Strict' | 'Lax'
+  expires?: number
+}
+
+/**
+ * 把项目内部 Cookie 格式反向转成 Playwright addCookies() 可接受的对象。
+ * 与 normalizePlaywrightCookies 互为逆过程，统一 sameSite/过期时间映射，
+ * 避免各脚本各写一份导致字段漂移。
+ */
+export function toAddCookiesInput(cookies: readonly unknown[]): AddCookiesInput[] {
+  return cookies.flatMap((item): AddCookiesInput[] => {
+    if (!item || typeof item !== 'object') return []
+    const c = item as Partial<ProjectCookie>
+    if (typeof c.name !== 'string' || !c.name) return []
+    if (typeof c.value !== 'string' || c.value === '') return []
+
+    const result: AddCookiesInput = {
+      name: c.name,
+      value: c.value,
+      domain: typeof c.domain === 'string' && c.domain ? c.domain : '.douyin.com',
+      path: typeof c.path === 'string' && c.path ? c.path : '/',
+      httpOnly: Boolean(c.httpOnly),
+      secure: Boolean(c.secure),
+      sameSite:
+        c.sameSite === 'no_restriction' ? 'None' : c.sameSite === 'strict' ? 'Strict' : 'Lax',
+    }
+    if (typeof c.expirationDate === 'number' && c.expirationDate > 0) {
+      result.expires = Math.floor(c.expirationDate)
+    }
+    return [result]
+  })
+}
+
 /** 把 Playwright ctx.cookies() 返回的对象规范化为项目格式。 */
-export function normalizePlaywrightCookies(cookies: readonly PlaywrightCookieInput[]): ProjectCookie[] {
+export function normalizePlaywrightCookies(
+  cookies: readonly PlaywrightCookieInput[],
+): ProjectCookie[] {
   return cookies.map((c) => {
     const hasExpiry = Boolean(c.expires && c.expires > 0)
     return {

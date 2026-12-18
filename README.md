@@ -290,12 +290,15 @@ dy-spark-pro/
 │  ├─ main.ts               核心逻辑：登录态、会话抓取、续火发送、存库、推送
 │  ├─ config.ts             共享配置加载：宽松 JSON、accounts.json、账号简写
 │  ├─ browser.ts            统一浏览器启动配置：多通道/无头自适应/反自动化参数
-│  ├─ cookie-format.ts      Cookie 规范化：扫码导出与本地导入共用
+│  ├─ cookie-format.ts      Cookie 规范化：扫码导出与本地导入/Browser 注入共用
+│  ├─ async.ts              共享超时工具：超时抛错版与兜底版
+│  ├─ login-risk.ts         扫码页风控判定与二维码截图节流（纯函数）
 │  └─ types/                类型定义
 ├─ scripts/
 │  ├─ setup.ts              交互式配置向导
 │  ├─ show-config.ts        查看当前生效配置
 │  ├─ login-qr.ts           扫码登录并导出 Cookie
+│  ├─ import-cookie.ts      从 Cookie-Editor JSON 本地导入登录态
 │  ├─ doctor.ts             一键体检环境、配置与登录态
 │  ├─ verify-accounts.ts    校验账号登录态
 │  ├─ whoami.ts             查看当前登录账号

@@ -14,14 +14,25 @@ import {
   normalizeCookieEditorCookies,
   normalizePlaywrightCookies,
   normalizeSameSite,
+  toAddCookiesInput,
 } from '../src/cookie-format'
 import {
   buildBrowserLaunchConfig,
+  launchOptionsFromEnv,
   resolveBrowserChannel,
   resolveHeadlessMode,
   toLaunchOptions,
 } from '../src/browser'
 import {
+  RISK_IFRAME_SOURCE,
+  RISK_TEXT_SOURCE,
+  RISK_WIDGET_SOURCE,
+  describeRiskSignals,
+  shouldCaptureQr,
+} from '../src/login-risk'
+import { withTimeout, withTimeoutFallback } from '../src/async'
+import {
+  hasStableTail,
   isEditorCleared,
   normalizeMessageTemplate,
   normalizeSparkName,
@@ -108,9 +119,7 @@ describe('parseAccountsEnvText', () => {
   })
 
   test('单个账号对象可省略外层数组', () => {
-    expect(parseAccountsEnvText('{"name":"独苗"}')).toEqual([
-      { name: '独苗' },
-    ])
+    expect(parseAccountsEnvText('{"name":"独苗"}')).toEqual([{ name: '独苗' }])
   })
 })
 
@@ -276,6 +285,34 @@ describe('isEditorCleared 发送结果校验', () => {
 
   test('正文夹带空白仍未发送', () => {
     expect(isEditorCleared('  续火花  ')).toBe(false)
+  })
+})
+
+// ---------- main.ts：采样稳定性（静置检测 / 虚拟滚动提前停止） ----------
+
+describe('hasStableTail 采样稳定性判定', () => {
+  test('尾部连续达到所需次数即稳定', () => {
+    expect(hasStableTail([0, 3, 3, 3], 3)).toBe(true)
+    expect(hasStableTail([1, 2, 3], 3)).toBe(false)
+  })
+
+  test('样本不足时不判稳', () => {
+    expect(hasStableTail([5, 5], 3)).toBe(false)
+    expect(hasStableTail([5, 5], 0)).toBe(false)
+  })
+
+  test('minValue 排除未就绪的 0 值', () => {
+    expect(hasStableTail([0, 0, 0], 3, 1)).toBe(false)
+    expect(hasStableTail([0, 2, 2, 2], 3, 1)).toBe(true)
+  })
+
+  test('required<=0 恒为 false', () => {
+    expect(hasStableTail([1, 1, 1], 0)).toBe(false)
+    expect(hasStableTail([1, 1, 1], -1)).toBe(false)
+  })
+
+  test('空数组不判稳', () => {
+    expect(hasStableTail([], 1)).toBe(false)
   })
 })
 
@@ -472,7 +509,9 @@ describe('buildBrowserLaunchConfig 统一启动配置', () => {
     expect(cfg.args).toContain('--disable-renderer-backgrounding')
     expect(cfg.args).toContain('--disable-background-timer-throttling')
     expect(cfg.args).toContain('--window-size=1280,800')
-    expect(buildBrowserLaunchConfig({ windowSize: '1920,1080' }).args).toContain('--window-size=1920,1080')
+    expect(buildBrowserLaunchConfig({ windowSize: '1920,1080' }).args).toContain(
+      '--window-size=1920,1080',
+    )
   })
 
   test('自定义 path 优先于 channel，二者不同时出现', () => {
@@ -492,5 +531,138 @@ describe('buildBrowserLaunchConfig 统一启动配置', () => {
   test('扫码场景 forceHeaded 覆盖无头配置', () => {
     const cfg = buildBrowserLaunchConfig({ headless: 'true', forceHeaded: true })
     expect(cfg.headless).toBe(false)
+  })
+})
+
+// ---------- browser.ts：launchOptionsFromEnv 便捷函数 ----------
+
+describe('launchOptionsFromEnv 一步式启动选项', () => {
+  test('输出等价于 toLaunchOptions(buildBrowserLaunchConfig())', () => {
+    const fromEnv = launchOptionsFromEnv({ browser: 'chrome', windowSize: '1366,768' })
+    const manual = toLaunchOptions(
+      buildBrowserLaunchConfig({ browser: 'chrome', windowSize: '1366,768' }),
+    )
+    expect(fromEnv).toEqual(manual)
+  })
+})
+
+// ---------- async.ts：共享超时工具 ----------
+
+describe('withTimeout / withTimeoutFallback 共享超时', () => {
+  test('withTimeout 正常 resolve', async () => {
+    expect(await withTimeout(Promise.resolve(42), 1000, '测试')).toBe(42)
+  })
+
+  test('withTimeout 超时抛中文错误', async () => {
+    await expect(withTimeout(new Promise(() => {}), 20, '探测')).rejects.toThrow(/探测/)
+  })
+
+  test('withTimeoutFallback 超时返回兜底值', async () => {
+    expect(await withTimeoutFallback(new Promise(() => {}), 20, 'fallback')).toBe('fallback')
+  })
+
+  test('withTimeoutFallback 异常也返回兜底值', async () => {
+    expect(await withTimeoutFallback(Promise.reject(new Error('x')), 1000, null)).toBe(null)
+  })
+})
+
+// ---------- login-risk.ts：扫码风控判定与截图节流 ----------
+
+describe('describeRiskSignals 风控信号判定', () => {
+  test('无信号返回 null', () => {
+    expect(describeRiskSignals({ textMatch: null, iframeHit: false, widgetHit: false })).toBe(null)
+  })
+
+  test('文案优先于 iframe 与组件', () => {
+    expect(describeRiskSignals({ textMatch: '安全验证', iframeHit: true, widgetHit: true })).toBe(
+      '「安全验证」提示',
+    )
+  })
+
+  test('iframe 优先于组件', () => {
+    expect(describeRiskSignals({ textMatch: null, iframeHit: true, widgetHit: true })).toBe(
+      '验证码 iframe',
+    )
+  })
+
+  test('仅有组件信号', () => {
+    expect(describeRiskSignals({ textMatch: null, iframeHit: false, widgetHit: true })).toBe(
+      '验证组件',
+    )
+  })
+
+  test('三套正则能匹配典型风险特征', () => {
+    expect(new RegExp(RISK_TEXT_SOURCE, 'i').test('请完成滑块验证')).toBe(true)
+    expect(new RegExp(RISK_IFRAME_SOURCE, 'i').test('https://x/captcha/embed')).toBe(true)
+    expect(new RegExp(RISK_WIDGET_SOURCE, 'i').test('geetest_slider_button')).toBe(true)
+  })
+})
+
+describe('shouldCaptureQr 二维码截图节流', () => {
+  test('间隔未到不截图', () => {
+    expect(shouldCaptureQr(1000 + 7999, 1000, 8000)).toBe(false)
+  })
+
+  test('间隔到达即截图', () => {
+    expect(shouldCaptureQr(1000 + 8000, 1000, 8000)).toBe(true)
+  })
+
+  test('从未截图过立即截图', () => {
+    expect(shouldCaptureQr(12345, 0, 8000)).toBe(true)
+  })
+
+  test('interval<=0 恒截图', () => {
+    expect(shouldCaptureQr(1, 99999, 0)).toBe(true)
+  })
+})
+
+// ---------- cookie-format.ts：项目格式反向转 Playwright addCookies ----------
+
+describe('toAddCookiesInput 反向映射', () => {
+  test('过滤无效项并套用默认 domain/path', () => {
+    const out = toAddCookiesInput([null, { name: '', value: 'x' }, { name: 'a', value: 'b' }])
+    expect(out.length).toBe(1)
+    expect(out[0]).toMatchObject({
+      name: 'a',
+      value: 'b',
+      domain: '.douyin.com',
+      path: '/',
+      sameSite: 'Lax',
+    })
+  })
+
+  test('sameSite 与过期时间正确映射', () => {
+    const out = toAddCookiesInput([
+      {
+        name: 's',
+        value: 'v',
+        domain: '.douyin.com',
+        sameSite: 'no_restriction',
+        expirationDate: 1800175766.9,
+      },
+      { name: 't', value: 'v', sameSite: 'strict' },
+      { name: 'u', value: 'v', sameSite: 'lax' },
+    ])
+    expect(out[0]?.sameSite).toBe('None')
+    expect(out[0]?.expires).toBe(1800175766)
+    expect(out[1]?.sameSite).toBe('Strict')
+    expect(out[2]?.sameSite).toBe('Lax')
+    expect(out[2]?.expires).toBeUndefined()
+  })
+
+  test('与 normalizePlaywrightCookies 往返字段一致', () => {
+    const original = {
+      domain: '.douyin.com',
+      expires: -1,
+      httpOnly: true,
+      name: 'sessionid',
+      path: '/',
+      sameSite: 'Lax',
+      secure: true,
+      value: 'sess',
+    }
+    const project = normalizePlaywrightCookies([original])
+    const back = toAddCookiesInput(project)[0]
+    expect(back).toMatchObject({ name: 'sessionid', value: 'sess', sameSite: 'Lax' })
   })
 })
