@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { loadAccountsConfig } from '../src/config'
+import { readAccountMeta, readTodayAccountState } from '../src/account-status'
 
 type Level = 'ok' | 'warn' | 'fail'
 
@@ -204,6 +205,28 @@ for (const account of accounts) {
   }
   if (mode === 'auto') {
     report('ok', '自动模式（按会话列表火花标记选人）')
+  }
+
+  const meta = readAccountMeta(name)
+  if (meta?.nickname) {
+    report(
+      'ok',
+      `上次登录抖音昵称：${meta.nickname}`,
+      meta.nickname !== name
+        ? `账号名「${name}」与昵称不同（使用自定义别名可忽略）；如扫错号请重新登录：bun scripts/login-qr.ts "${name}"`
+        : `记录时间：${meta.updatedAt}`,
+    )
+  }
+
+  const today = readTodayAccountState(name)
+  if (today.autoDone || today.sent.length > 0) {
+    const todayText = today.autoDone
+      ? `自动续火已完成${today.autoDoneAt ? ` ${today.autoDoneAt}` : ''}`
+      : '进行中'
+    report(
+      'ok',
+      `今日进度：${todayText}${today.sent.length > 0 ? `（已发 ${today.sent.length} 人）` : ''}`,
+    )
   }
 
   if (hasProfile && headless) {

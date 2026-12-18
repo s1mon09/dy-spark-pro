@@ -300,3 +300,10 @@ export function resolveDefaultAccountName(): string {
 export function readAccountName(account: RawAccountConfig): string {
   return typeof account.name === 'string' && account.name.trim() ? account.name.trim() : '?'
 }
+
+/**
+ * 把账号名转成安全文件名，与 .state / 失败截图等路径保持一致。
+ */
+export function toSafeFileName(value: string): string {
+  return value.replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]+/g, '-').replace(/^-+|-+$/g, '') || 'account'
+}

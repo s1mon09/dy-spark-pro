@@ -1,5 +1,5 @@
 // 校验账号登录态：逐个打开创作者中心私信页，确认登录有效、会话列表能正常渲染。
-// 用法：bun scripts/verify-accounts.ts
+// 用法：bun scripts/verify-accounts.ts [账号名，多个用逗号分隔]
 import 'dotenv/config'
 import { chromium } from 'playwright'
 import { existsSync, readFileSync } from 'node:fs'
@@ -151,12 +151,41 @@ async function checkAccount(account: AccountInput): Promise<{ ok: boolean; detai
   }
 }
 
+const requestedNames = [
+  ...new Set(
+    process.argv
+      .slice(2)
+      .join(',')
+      .split(/[,，]/)
+      .map((item) => item.trim())
+      .filter(Boolean),
+  ),
+]
+const targetAccounts =
+  requestedNames.length > 0
+    ? accounts.filter((account) => {
+        if (requestedNames.includes(account.name)) {
+          return true
+        }
+        return false
+      })
+    : accounts
+
+if (requestedNames.length > 0) {
+  const available = accounts.map((account) => account.name)
+  const unknown = requestedNames.filter((name) => !available.includes(name))
+  if (unknown.length > 0) {
+    console.error(`找不到指定账号：${unknown.join('、')}（当前已配置：${available.join('、')}）`)
+    process.exit(3)
+  }
+}
+
 let failed = 0
-for (let i = 0; i < accounts.length; i += 1) {
+for (let i = 0; i < targetAccounts.length; i += 1) {
   if (i > 0) await sleep(25000)
-  const result = await checkAccount(accounts[i])
+  const result = await checkAccount(targetAccounts[i]!)
   if (!result.ok) failed += 1
-  console.log(`${result.ok ? '✅' : '❌'} ${accounts[i].name}：${result.detail}`)
+  console.log(`${result.ok ? '✅' : '❌'} ${targetAccounts[i]!.name}：${result.detail}`)
 }
 
 if (failed > 0) {

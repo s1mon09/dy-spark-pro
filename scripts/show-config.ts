@@ -10,6 +10,7 @@ import {
   readAccountName,
   type LoadedAccountsConfig,
 } from '../src/config'
+import { readAccountMeta, readTodayAccountState } from '../src/account-status'
 
 function formatList(value: unknown): string {
   if (value === undefined || value === null) {
@@ -30,6 +31,26 @@ function countCookies(filePath: string): number {
   } catch {
     return 0
   }
+}
+
+function describeToday(accountName: string): string {
+  const today = readTodayAccountState(accountName)
+  if (today.autoDone) {
+    const at = today.autoDoneAt ? ` ${today.autoDoneAt}` : ''
+    return `已完成${at}${today.sent.length > 0 ? `（已发 ${today.sent.length} 人）` : ''}`
+  }
+  if (today.sent.length > 0) {
+    return `进行中（已发 ${today.sent.length} 人）`
+  }
+  return '今日未执行'
+}
+
+function describeMeta(accountName: string): string | undefined {
+  const meta = readAccountMeta(accountName)
+  if (!meta?.nickname) {
+    return undefined
+  }
+  return `${meta.nickname}（最近记录 ${meta.updatedAt}）`
 }
 
 function maskBarkUrl(url: string): string {
@@ -68,6 +89,11 @@ if (!loaded) {
   console.log(
     `  排除名单（DOUYIN_TARGET_EXCLUDE）：${formatList(process.env.DOUYIN_TARGET_EXCLUDE)}`,
   )
+  const defaultMeta = describeMeta('默认账号')
+  if (defaultMeta) {
+    console.log(`  抖音昵称：${defaultMeta}`)
+  }
+  console.log(`  今日进度：${describeToday('默认账号')}`)
 } else {
   console.log(`账号配置来源：${loaded.source}（${loaded.accounts.length} 个账号）`)
   if (loaded.source === ACCOUNTS_FILE_NAME) {
@@ -113,6 +139,11 @@ if (!loaded) {
     console.log(`\n  ${index + 1}) ${name}`)
     console.log(`     模式：${mode}（${targetText}）`)
     console.log(`     登录：${loginText}`)
+    const metaText = describeMeta(name)
+    if (metaText) {
+      console.log(`     抖音昵称：${metaText}`)
+    }
+    console.log(`     今日进度：${describeToday(name)}`)
     const template =
       typeof account.messageTemplate === 'string' && account.messageTemplate.trim()
         ? account.messageTemplate.trim().replace(/\r?\n/g, '\\n')

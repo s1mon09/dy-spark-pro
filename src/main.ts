@@ -8,7 +8,7 @@ import {
   type Page,
 } from 'playwright'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createInterface } from 'node:readline/promises'
@@ -18,7 +18,7 @@ import dayjs from 'dayjs'
 import 'dayjs/locale/zh-cn'
 import utc from 'dayjs/plugin/utc'
 import timezone from 'dayjs/plugin/timezone'
-import { loadAccountsConfig, parseJsonFlexible, parseNameList } from './config'
+import { loadAccountsConfig, parseJsonFlexible, parseNameList, toSafeFileName } from './config'
 import type { DouyinCookie, SameSite } from './types/douyin-cookie'
 import type { Yiyan } from './types/yiyan'
 
@@ -122,7 +122,20 @@ async function main(): Promise<void> {
   const autoClose = resolveAutoClose()
   const includeYiyanSource = resolveYiyanIncludeSource()
   const globalMessageTemplate = resolveSparkMessageTemplate()
-  const accounts = resolveDouyinAccounts(globalMessageTemplate)
+  const allAccounts = resolveDouyinAccounts(globalMessageTemplate)
+  const accountFilter = resolveCliAccountFilter()
+  let accounts = allAccounts
+  if (accountFilter.length > 0) {
+    const available = allAccounts.map((account) => account.name)
+    const unknown = accountFilter.filter((name) => !available.includes(name))
+    if (unknown.length > 0) {
+      throw new Error(
+        `找不到指定账号：${unknown.join('、')}（当前已配置：${available.join('、')}）`,
+      )
+    }
+    accounts = allAccounts.filter((account) => accountFilter.includes(account.name))
+    console.log(`仅执行指定账号：${accounts.map((account) => account.name).join('、')}`)
+  }
   // 白天兜底重试时，如果当天已经全部发过，就不必再启动浏览器。
   const pendingAccounts: DouyinAccount[] = []
   for (const account of accounts) {
@@ -519,6 +532,19 @@ async function runDouyinAccount(
       await markAutoRunCompleted(account.name)
     }
 
+    await appendRunRecord({
+      ts: dayjs().format('YYYY-MM-DD HH:mm:ss'),
+      account: account.name,
+      captured: sparkDays.size,
+      targets: targetNames.length,
+      sent: sentCount,
+      missing: missingNames,
+      failed: failedNames,
+      retried: [],
+      anomalies: [],
+      durationSec: Math.round((Date.now() - startedAt) / 1000),
+    })
+
     if (missingNames.length > 0 || failedNames.length > 0) {
       const detail = [
         missingNames.length > 0 ? `未找到：${missingNames.join('、')}` : '',
@@ -825,6 +851,64 @@ async function scrollConversationList(page: Page, mode: 'top' | 'down'): Promise
     .catch(() => false)
 }
 
+/**
+ * 解析命令行 --account：支持 `--account 账号A,账号B`、`-a 账号A`、`--account=账号A`。
+ */
+function resolveCliAccountFilter(): string[] {
+  const args = process.argv.slice(2)
+  const names: string[] = []
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? ''
+
+    if (arg === '--account' || arg === '-a') {
+      const next = args[index + 1]
+      if (!next || next.startsWith('-')) {
+        throw new Error(`${arg} 后面需要指定账号名，例如：--account 泡面`)
+      }
+      names.push(...parseNameList(next, arg))
+      index += 1
+      continue
+    }
+
+    if (arg.startsWith('--account=')) {
+      const parsed = parseNameList(arg.slice('--account='.length), '--account')
+      if (parsed.length === 0) {
+        throw new Error('--account 后面需要指定账号名，例如：--account 泡面')
+      }
+      names.push(...parsed)
+    }
+  }
+
+  return [...new Set(names)]
+}
+
+interface RunRecord {
+  ts: string
+  account: string
+  captured: number
+  targets: number
+  sent: number
+  missing: string[]
+  failed: string[]
+  retried: string[]
+  anomalies: string[]
+  durationSec: number
+}
+
+/**
+ * 追加一条运行记录到 data/runs.jsonl，供看板的运行记录表格展示。
+ */
+async function appendRunRecord(record: RunRecord): Promise<void> {
+  try {
+    const file = process.env.SPARK_RUNS_PATH?.trim() || `${SPARK_HISTORY_DIRECTORY}/runs.jsonl`
+    await mkdir(SPARK_HISTORY_DIRECTORY, { recursive: true })
+    await appendFile(file, `${JSON.stringify(record)}\n`, 'utf8')
+  } catch (error) {
+    console.error('写入运行记录失败:', toError(error).message)
+  }
+}
+
 function sentStatePath(accountName: string): string {
   return `${SENT_STATE_DIRECTORY}/sent-${dayjs().format('YYYY-MM-DD')}-${toSafeFileName(accountName)}.json`
 }
@@ -878,10 +962,6 @@ async function captureFailureScreenshot(
   } catch (error) {
     console.error('保存失败截图失败:', error)
   }
-}
-
-function toSafeFileName(value: string): string {
-  return value.replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]+/g, '-').replace(/^-+|-+$/g, '') || 'account'
 }
 
 function toError(error: unknown): Error {
