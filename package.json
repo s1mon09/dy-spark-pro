@@ -8,6 +8,8 @@
     "config": "bun scripts/show-config.ts",
     "login": "bun scripts/login-qr.ts",
     "login:all": "bun scripts/login-qr.ts --all",
+    "import-cookie": "bun scripts/import-cookie.ts",
+    "mcp": "bun scripts/mcp.ts",
     "verify": "bun scripts/verify-accounts.ts",
     "whoami": "bun scripts/whoami.ts",
     "doctor": "bun scripts/doctor.ts",

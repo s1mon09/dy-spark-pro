@@ -1,6 +1,6 @@
 // 抖音扫码登录：支持单账号、多账号（逗号分隔）与 --all 依次登录。
 // 用法：
-//   bun scripts/login-qr.ts [账号名 ...] [端口] [--all]
+//   bun scripts/login-qr.ts [账号名 ...] [端口] [--all] [--timeout=秒]
 // 产出：
 //   .profile-<账号名>/             浏览器持久化配置（设备指纹）
 //   data/cookies/<账号名>.json     登录 Cookie，src/main.ts 启动时自动读取并注入
@@ -17,6 +17,7 @@ import { readAccountMeta, saveAccountMeta } from '../src/account-status'
 interface LoginOptions {
   accounts: string[]
   port: number
+  timeoutSeconds: number
 }
 
 function configuredAccountNames(): string[] {
@@ -34,9 +35,14 @@ function parseLoginArgs(): LoginOptions {
   const names: string[] = []
   let loginAll = false
   let port = Number(process.env.QR_PORT ?? 8099)
+  let timeoutSeconds = Number(process.env.QR_TIMEOUT ?? 600)
+  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
+    timeoutSeconds = 600
+  }
 
-  for (const rawArg of process.argv.slice(2)) {
-    const arg = rawArg.trim()
+  const args = process.argv.slice(2)
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = (args[index] ?? '').trim()
     if (!arg) {
       continue
     }
@@ -48,6 +54,22 @@ function parseLoginArgs(): LoginOptions {
       const parsed = Number(arg.slice('--port='.length))
       if (Number.isInteger(parsed) && parsed > 0) {
         port = parsed
+      }
+      continue
+    }
+    if (arg === '--timeout' || arg === '-t') {
+      const next = args[index + 1]
+      const parsed = Number(next)
+      if (next && Number.isFinite(parsed) && parsed > 0) {
+        timeoutSeconds = parsed
+        index += 1
+      }
+      continue
+    }
+    if (arg.startsWith('--timeout=')) {
+      const parsed = Number(arg.slice('--timeout='.length))
+      if (Number.isFinite(parsed) && parsed > 0) {
+        timeoutSeconds = parsed
       }
       continue
     }
@@ -80,7 +102,31 @@ function parseLoginArgs(): LoginOptions {
     accounts = ['默认账号']
   }
 
-  return { accounts: [...new Set(accounts)], port }
+  return { accounts: [...new Set(accounts)], port, timeoutSeconds }
+}
+
+/**
+ * 把底层错误翻译成用户能看懂的排查建议。
+ */
+function explainLoginError(error: Error): string {
+  const message = error.message.split('\n')[0] ?? error.message
+  if (/Executable doesn't exist|playwright install|browserType\.launch/i.test(error.message)) {
+    return `${message}。请先安装浏览器：bunx playwright install chromium`
+  }
+  if (
+    /ProcessSingleton|SingletonLock|profile is already in use|already in use/i.test(error.message)
+  ) {
+    return `${message}。浏览器配置目录可能被占用，请关闭残留的 Chromium 进程后重试`
+  }
+  if (/Target page, context or browser has been closed/i.test(error.message)) {
+    return `${message}。浏览器窗口被关闭或崩溃，请重新运行登录`
+  }
+  if (
+    /net::ERR_|ECONNREFUSED|ETIMEDOUT|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION/i.test(error.message)
+  ) {
+    return `${message}。网络连接失败：请检查网络/代理；云服务器或 AI 工具所在 IP 容易触发抖音风控，建议在本机或住宅网络完成扫码`
+  }
+  return message
 }
 
 type LoginStatus = 'preparing' | 'waiting' | 'success' | 'error' | 'done'
@@ -522,9 +568,13 @@ for (let index = 0; index < options.accounts.length; index += 1) {
     const page = ctx.pages()[0] || (await ctx.newPage())
 
     console.log('正在打开抖音登录页…')
-    await page
+    const navError = await page
       .goto('https://creator.douyin.com/', { waitUntil: 'domcontentloaded', timeout: 120000 })
-      .catch(() => {})
+      .then(() => undefined)
+      .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))))
+    if (navError) {
+      console.log(`打开登录页失败：${explainLoginError(navError)}`)
+    }
     await page.waitForTimeout(2500)
 
     // 二维码弹窗可能自动出现，也可能需要点「登录」；最多等 40 秒直至出现二维码元素。
@@ -552,21 +602,35 @@ for (let index = 0; index < options.accounts.length; index += 1) {
         }
         console.log('二维码已出现，请用抖音 App 扫码并在手机上确认登录\n')
       } else {
+        const pageInfo = await withTimeout(
+          page.evaluate(() => ({
+            url: location.href,
+            title: document.title,
+            text: (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 160),
+          })),
+          5000,
+          { url: page.url(), title: '', text: '' },
+        )
+        const riskHint = /验证码|访问频繁|环境异常|安全验证|滑块|操作频繁/.test(pageInfo.text)
+          ? '页面出现风控/验证提示，请换用本机或住宅网络重试，或稍后再试'
+          : '二维码可能加载较慢，脚本会继续等待；若一直不出现请检查网络后重试'
         pageState = {
           accountName,
           index: index + 1,
           total,
           status: 'waiting',
-          message: '暂未检测到二维码，正在尝试刷新页面…',
+          message: `暂未检测到二维码：${riskHint}`,
         }
-        console.log('暂未检测到二维码，继续尝试刷新页面…\n')
+        console.log(`暂未检测到二维码：${riskHint}`)
+        console.log(`页面状态：${JSON.stringify(pageInfo)}`)
       }
     }
 
     let logged = false
     let lastCheck = 0
+    const deadline = Date.now() + options.timeoutSeconds * 1000
 
-    for (let attempt = 0; attempt < 900 && !cancelled; attempt += 1) {
+    while (!cancelled && Date.now() < deadline) {
       await captureQr(page)
 
       // 登录 Cookie 是 httpOnly，document.cookie 读不到，必须从浏览器 Cookie 存储里检查。
@@ -636,9 +700,11 @@ for (let index = 0; index < options.accounts.length; index += 1) {
         index: index + 1,
         total,
         status: 'error',
-        message: '等待扫码超时，请重新运行命令获取新的二维码',
+        message: `等待扫码超时（${options.timeoutSeconds} 秒），请重新运行命令获取新二维码`,
       }
-      console.log('⏱ 等待扫码超时，请重新运行命令获取新的二维码')
+      console.log(
+        `⏱ 等待扫码超时（${options.timeoutSeconds} 秒），请重新运行命令获取新二维码；可用 --timeout=秒 调整等待时长`,
+      )
       continue
     }
 
@@ -724,14 +790,16 @@ for (let index = 0; index < options.accounts.length; index += 1) {
     if (!cancelled) {
       failed = true
       failedAccounts.push(accountName)
+      const reason =
+        error instanceof Error ? explainLoginError(error) : String(error).split('\n')[0]
       pageState = {
         accountName,
         index: index + 1,
         total,
         status: 'error',
-        message: `登录异常：${(error as Error).message.split('\n')[0]}`,
+        message: `登录异常：${reason}`,
       }
-      console.error(`❌ 账号「${accountName}」登录异常：${(error as Error).message.split('\n')[0]}`)
+      console.error(`❌ 账号「${accountName}」登录异常：${reason}`)
     }
   } finally {
     await ctx?.close().catch(() => {})
