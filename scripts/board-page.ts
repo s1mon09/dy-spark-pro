@@ -20,6 +20,12 @@ export interface RunEntry {
   durationSec: number
 }
 
+export interface ArtifactInfo {
+  name: string
+  size: number
+  mtime: number
+}
+
 export interface BoardPageData {
   selectedAccount: string | null
   source: string | null
@@ -29,6 +35,7 @@ export interface BoardPageData {
   allSeries: FriendSeries[]
   days: string[]
   runs: RunEntry[]
+  artifacts: ArtifactInfo[]
   editableAccounts: boolean
   editableReason: string | undefined
   runsPath: string
@@ -105,8 +112,15 @@ function loginTitle(account: AccountStatus): string {
   return `profile: ${account.login.profileDir}${account.login.profileExists ? '（存在）' : '（不存在）'}\ncookie: ${account.login.cookieFile}${account.login.cookieExists ? `（${account.login.cookieCount} 条）` : '（不存在）'}`
 }
 
+function formatArtifactTime(ms: number): string {
+  const date = new Date(ms)
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 function renderAccountCard(account: AccountStatus, selectedAccount: string | null): string {
   const active = selectedAccount === account.name
+  const enabled = account.enabled
   const nickname = account.meta?.nickname
   const targetDetail =
     account.targetMode === 'static'
@@ -114,10 +128,10 @@ function renderAccountCard(account: AccountStatus, selectedAccount: string | nul
       : `排除：${account.targetExclude.length > 0 ? account.targetExclude.join('、') : '无'}`
   const nameAttr = escapeHtml(account.name)
 
-  return `<div class="acct${active ? ' active' : ''}">
+  return `<div class="acct${active ? ' active' : ''}${enabled ? '' : ' disabled'}">
     <div class="acct-top">
       <a class="acct-name" href="?account=${encodeURIComponent(account.name)}">${nameAttr}</a>
-      <span class="tag ${account.login.loggedIn ? 'ok' : 'bad'}">${account.login.loggedIn ? '已登录' : '未登录'}</span>
+      <div class="acct-tags">${enabled ? '' : '<span class="tag warn">已禁用</span>'}<span class="tag ${account.login.loggedIn ? 'ok' : 'bad'}">${account.login.loggedIn ? '已登录' : '未登录'}</span></div>
     </div>
     ${nickname ? `<div class="acct-nick">抖音昵称：${escapeHtml(nickname)}</div>` : ''}
     <div class="acct-row"><span>续火模式</span><b>${account.targetMode === 'auto' ? '自动识别火花好友' : '固定好友名单'}</b></div>
@@ -125,10 +139,11 @@ function renderAccountCard(account: AccountStatus, selectedAccount: string | nul
     <div class="acct-row"><span>登录文件</span><b title="${escapeHtml(loginTitle(account))}">${escapeHtml(loginSummary(account))}</b></div>
     <div class="acct-detail">${escapeHtml(targetDetail)}</div>
     <div class="acct-actions">
-      <button type="button" class="mini primary" data-action="run" data-job-account="${nameAttr}">续火</button>
+      <button type="button" class="mini primary" data-action="run" data-job-account="${nameAttr}"${enabled ? '' : ' disabled'} title="${enabled ? '立即执行该账号续火' : '账号已禁用'}">续火</button>
       <button type="button" class="mini" data-action="verify" data-job-account="${nameAttr}">校验</button>
       <button type="button" class="mini" data-action="collect" data-job-account="${nameAttr}">抓取</button>
       <button type="button" class="mini" data-action="login" data-job-account="${nameAttr}">扫码登录</button>
+      <button type="button" class="mini" data-toggle-account="${nameAttr}">${enabled ? '禁用' : '启用'}</button>
       <button type="button" class="mini" data-edit-account="${nameAttr}">编辑</button>
       <button type="button" class="mini danger" data-delete-account="${nameAttr}">删除</button>
     </div>
@@ -252,8 +267,23 @@ export function renderBoardPage(data: BoardPageData): string {
     ? '<div class="empty">该账号还没有运行记录。</div>'
     : '<div class="empty">还没有运行记录，点击上方「立即续火」后会出现在这里。</div>'
 
-  const deleteDisabled = data.editableAccounts ? '' : ''
-  void deleteDisabled
+  const artifacts = data.artifacts
+  const artifactCards = artifacts
+    .map((artifact) => {
+      const url = `/api/artifacts/${encodeURIComponent(artifact.name)}`
+      return `<a class="artifact" href="${url}" data-artifact-link="${url}" target="_blank" rel="noopener" title="点击查看大图">
+      <img data-artifact-src="${url}" alt="${escapeHtml(artifact.name)}" loading="lazy" />
+      <div class="artifact-meta"><div class="artifact-name">${escapeHtml(artifact.name)}</div><div>${formatArtifactTime(artifact.mtime)} · ${Math.max(1, Math.round(artifact.size / 1024))} KB</div></div>
+    </a>`
+    })
+    .join('\n')
+  const scheduleAccountOptions = [
+    '<option value="">全部已启用账号</option>',
+    ...accounts.map(
+      (account) =>
+        `<option value="${escapeHtml(account.name)}"${account.enabled ? '' : ' disabled'}>${escapeHtml(account.name)}${account.enabled ? '' : '（已禁用）'}</option>`,
+    ),
+  ].join('')
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -320,7 +350,10 @@ export function renderBoardPage(data: BoardPageData): string {
   .acct { padding: 15px 16px; border-radius: 16px; border: 1px solid var(--border); background: var(--card); transition: .18s; }
   .acct:hover { border-color: rgba(255, 111, 150, .4); background: var(--card-hover); }
   .acct.active { border-color: rgba(255, 111, 150, .65); background: var(--rose-soft); box-shadow: 0 8px 30px rgba(255, 111, 150, .08); }
+  .acct.disabled { opacity: .68; }
+  .acct.disabled:hover { opacity: .9; }
   .acct-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 7px; }
+  .acct-tags { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
   .acct-name { font-size: 15px; font-weight: 600; }
   .acct-name:hover { color: #ffd0dd; }
   .acct-nick { font-size: 12px; color: #ffd0dd; margin-bottom: 8px; }
@@ -332,6 +365,13 @@ export function renderBoardPage(data: BoardPageData): string {
   .mini:hover { border-color: rgba(255, 111, 150, .45); color: #fff; }
   .mini.primary { background: rgba(255, 111, 150, .16); border-color: rgba(255, 111, 150, .35); color: #ffd0dd; }
   .mini.danger { color: #ff8aab; }
+  .mini:disabled { opacity: .4; cursor: not-allowed; }
+  .artifacts-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }
+  .artifact { display: block; border: 1px solid var(--border); border-radius: 14px; overflow: hidden; background: var(--card); transition: .18s; }
+  .artifact:hover { border-color: rgba(255, 111, 150, .45); background: var(--card-hover); }
+  .artifact img { width: 100%; height: 150px; object-fit: cover; display: block; background: #000; }
+  .artifact-meta { padding: 8px 10px; font-size: 11px; color: var(--muted); line-height: 1.6; }
+  .artifact-name { color: #d9d9ea; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .table-wrap { overflow-x: auto; border-radius: 16px; border: 1px solid var(--border); background: rgba(255, 255, 255, .03); }
   table { width: 100%; border-collapse: collapse; min-width: 660px; }
   th, td { text-align: left; padding: 11px 14px; font-size: 14px; border-bottom: 1px solid rgba(255, 255, 255, .05); vertical-align: middle; }
@@ -365,7 +405,7 @@ export function renderBoardPage(data: BoardPageData): string {
   .icon-btn { border: none; background: transparent; color: var(--muted); font-size: 22px; line-height: 1; cursor: pointer; padding: 2px 6px; }
   .icon-btn:hover { color: #fff; }
   .modal label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
-  .modal input[type="text"], .modal input[type="password"], .modal select, .modal textarea {
+  .modal input[type="text"], .modal input[type="password"], .modal input[type="time"], .modal select, .modal textarea {
     display: block; width: 100%; margin-top: 6px; padding: 9px 11px; border-radius: 10px;
     border: 1px solid var(--border); background: rgba(0, 0, 0, .3); color: var(--text); font-size: 13px; outline: none;
   }
@@ -397,6 +437,10 @@ export function renderBoardPage(data: BoardPageData): string {
     </div>
     <div class="top-actions">
       <a class="btn" href="${selectedAccount ? `?account=${encodeURIComponent(selectedAccount)}` : '/'}">↻ 刷新</a>
+      <button type="button" class="btn" id="exportBackup">⬇ 导出配置</button>
+      <button type="button" class="btn" id="importBackup">⬆ 导入配置</button>
+      <input type="file" id="importFile" accept=".json,application/json" style="display:none" />
+      <button type="button" class="btn" id="openSchedule">⏰ 定时任务</button>
       <button type="button" class="btn" id="openSettings">⚙ 全局设置</button>
       <button type="button" class="btn primary" id="addAccount">＋ 新增账号</button>
     </div>
@@ -460,6 +504,14 @@ export function renderBoardPage(data: BoardPageData): string {
     <tbody>${runRows}</tbody>
   </table></div>`
   }
+
+  <div class="sec-head" style="margin-top:30px"><h2 style="margin:0">失败截图</h2></div>
+  <div class="sec-sub" style="margin-top:4px">任务失败时自动保存的现场截图，保存在 artifacts/ · 点击查看大图</div>
+  ${
+    artifacts.length === 0
+      ? '<div class="empty">还没有失败截图。任务失败后会自动保存在这里，方便排查登录失效或页面异常。</div>'
+      : `<div class="artifacts-grid">${artifactCards}</div>`
+  }
 </div>
 
 <div class="modal-backdrop hidden" id="accountModal">
@@ -477,6 +529,7 @@ export function renderBoardPage(data: BoardPageData): string {
       </label>
       <div id="staticFields"><label>固定好友名单（多个用逗号分隔）<input type="text" id="acctTargetNames" placeholder="好友1,好友2" /></label></div>
       <div id="autoFields"><label>排除好友（多个用逗号分隔，可留空）<input type="text" id="acctTargetExclude" placeholder="不想续的人" /></label></div>
+      <div class="check-row"><input type="checkbox" id="acctEnabled" checked /><span>启用该账号（关闭后自动续火会跳过，仍可手动校验/扫码登录）</span></div>
       <label>该账号专属消息模板（留空使用全局模板）<textarea id="acctTemplate" rows="2" placeholder="{{friend}}，今天也要续火花🔥"></textarea></label>
       <div class="modal-actions">
         <button type="button" class="btn" data-close>取消</button>
@@ -505,6 +558,23 @@ export function renderBoardPage(data: BoardPageData): string {
   </div>
 </div>
 
+<div class="modal-backdrop hidden" id="scheduleModal">
+  <div class="modal">
+    <div class="modal-head"><h3>定时续火</h3><button type="button" class="icon-btn" data-close>×</button></div>
+    <form id="scheduleForm">
+      <p class="hint-text">由当前看板进程按北京时间每天执行一次。开启后请保持 <code>bun run board</code> 常驻运行；如果已经使用系统 systemd 定时器，请勿重复开启。到点自动执行全部（或指定）已启用账号的续火，当天已发送过的好友会自动跳过。</p>
+      <div class="check-row"><input type="checkbox" id="schedEnabled" /><span>启用看板定时续火</span></div>
+      <label>每天执行时间（北京时间）<input type="time" id="schedTime" required /></label>
+      <label>执行账号<select id="schedAccount">${scheduleAccountOptions}</select></label>
+      <p class="hint-text" id="schedState"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close>取消</button>
+        <button type="submit" class="btn primary">保存定时设置</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <div class="toast hidden" id="toast"></div>
 
 <script>
@@ -525,6 +595,11 @@ export function renderBoardPage(data: BoardPageData): string {
       } catch (e) {}
     })
   }
+  document.querySelectorAll('[data-artifact-src]').forEach(function (img) {
+    var base = img.getAttribute('data-artifact-src')
+    if (!base) return
+    img.setAttribute('src', token ? base + '?token=' + encodeURIComponent(token) : base)
+  })
 
   var toastTimer = null
   function toast(message, isError) {
@@ -552,7 +627,7 @@ export function renderBoardPage(data: BoardPageData): string {
       if (modal) modal.classList.add('hidden')
     })
   })
-  ;['accountModal', 'settingsModal'].forEach(function (id) {
+  ;['accountModal', 'settingsModal', 'scheduleModal'].forEach(function (id) {
     $(id).addEventListener('click', function (e) {
       if (e.target === $(id)) $(id).classList.add('hidden')
     })
@@ -582,6 +657,7 @@ export function renderBoardPage(data: BoardPageData): string {
       $('acctTargetNames').value = ''
       $('acctTargetExclude').value = ''
       $('acctTemplate').value = ''
+      $('acctEnabled').checked = true
       toggleAccountFields()
       $('accountModal').classList.remove('hidden')
     } catch (err) { toast(err.message, true) }
@@ -602,6 +678,7 @@ export function renderBoardPage(data: BoardPageData): string {
         $('acctTargetNames').value = (acct.targetNames || []).join(',')
         $('acctTargetExclude').value = (acct.targetExclude || []).join(',')
         $('acctTemplate').value = acct.messageTemplate || ''
+        $('acctEnabled').checked = acct.enabled !== false
         toggleAccountFields()
         $('accountModal').classList.remove('hidden')
       } catch (err) { toast(err.message, true) }
@@ -630,7 +707,8 @@ export function renderBoardPage(data: BoardPageData): string {
         targetMode: mode,
         targetNames: mode === 'static' ? targetNames : [],
         targetExclude: mode === 'auto' ? targetExclude : [],
-        messageTemplate: $('acctTemplate').value.trim()
+        messageTemplate: $('acctTemplate').value.trim(),
+        enabled: $('acctEnabled').checked
       })
       await api('/api/accounts', { method: 'POST', body: JSON.stringify({ accounts: list }) })
       toast('账号配置已保存，正在刷新…')
@@ -645,11 +723,34 @@ export function renderBoardPage(data: BoardPageData): string {
       try {
         var cfg = await getAccountsConfig()
         var list = (cfg.accounts || []).filter(function (a) { return a.name !== name }).map(function (a) {
-          return { name: a.name, targetMode: a.targetMode, targetNames: a.targetNames || [], targetExclude: a.targetExclude || [], messageTemplate: a.messageTemplate || '' }
+          return { name: a.name, targetMode: a.targetMode, targetNames: a.targetNames || [], targetExclude: a.targetExclude || [], messageTemplate: a.messageTemplate || '', enabled: a.enabled !== false }
         })
         await api('/api/accounts', { method: 'POST', body: JSON.stringify({ accounts: list }) })
         toast('已删除，正在刷新…')
         setTimeout(function () { location.reload() }, 600)
+      } catch (err) { toast(err.message, true) }
+    })
+  })
+
+  document.querySelectorAll('[data-toggle-account]').forEach(function (btn) {
+    btn.addEventListener('click', async function () {
+      var name = btn.getAttribute('data-toggle-account')
+      try {
+        var cfg = await getAccountsConfig()
+        if (!cfg.editable) { toast(cfg.reason || '当前账号配置不可在面板中编辑', true); return }
+        var list = (cfg.accounts || []).map(function (a) {
+          return {
+            name: a.name,
+            targetMode: a.targetMode,
+            targetNames: a.targetNames || [],
+            targetExclude: a.targetExclude || [],
+            messageTemplate: a.messageTemplate || '',
+            enabled: a.name === name ? !(a.enabled !== false) : a.enabled !== false
+          }
+        })
+        await api('/api/accounts', { method: 'POST', body: JSON.stringify({ accounts: list }) })
+        toast('已更新账号启用状态，正在刷新…')
+        setTimeout(function () { location.reload() }, 500)
       } catch (err) { toast(err.message, true) }
     })
   })
@@ -759,6 +860,87 @@ export function renderBoardPage(data: BoardPageData): string {
       $('settingsModal').classList.add('hidden')
       toast('全局设置已保存，正在刷新…')
       setTimeout(function () { location.reload() }, 700)
+    } catch (err) { toast(err.message, true) }
+  })
+
+  $('exportBackup').addEventListener('click', async function () {
+    try {
+      var headers = {}
+      if (token) headers['X-Spark-Token'] = token
+      var res = await fetch('/api/backup', { headers: headers })
+      var text = await res.text()
+      if (!res.ok) {
+        var message = '导出失败：' + res.status
+        try { var parsed = JSON.parse(text); if (parsed && parsed.error) message = parsed.error } catch (e) {}
+        throw new Error(message)
+      }
+      var blob = new Blob([text], { type: 'application/json' })
+      var url = URL.createObjectURL(blob)
+      var a = document.createElement('a')
+      var d = new Date()
+      var pad = function (n) { return String(n).padStart(2, '0') }
+      a.href = url
+      a.download = 'dy-spark-backup-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '.json'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      toast('已导出配置备份（不含 Cookie 与 Bark 密钥）')
+    } catch (err) { toast(err.message, true) }
+  })
+
+  $('importBackup').addEventListener('click', function () { $('importFile').click() })
+
+  $('importFile').addEventListener('change', async function () {
+    var input = $('importFile')
+    var file = input.files && input.files[0]
+    if (!file) return
+    try {
+      var text = await file.text()
+      var parsed = JSON.parse(text)
+      var accounts = Array.isArray(parsed) ? parsed : (parsed && parsed.accounts)
+      if (!Array.isArray(accounts)) throw new Error('备份文件里没有找到 accounts 数组')
+      if (!confirm('将用备份文件覆盖当前账号与基础设置（同账号的 Cookie / 登录文件会保留），确定继续？')) return
+      var body = { accounts: accounts }
+      if (parsed && parsed.settings && typeof parsed.settings === 'object') body.settings = parsed.settings
+      await api('/api/backup/import', { method: 'POST', body: JSON.stringify(body) })
+      toast('配置已导入，正在刷新…')
+      setTimeout(function () { location.reload() }, 600)
+    } catch (err) {
+      toast(err.message, true)
+    } finally {
+      input.value = ''
+    }
+  })
+
+  $('openSchedule').addEventListener('click', async function () {
+    try {
+      var s = await api('/api/schedule')
+      $('schedEnabled').checked = !!s.enabled
+      $('schedTime').value = s.time || '00:10'
+      $('schedAccount').value = s.account || ''
+      var stateText = s.enabled && s.nextRunAt
+        ? ('下次运行：' + new Date(s.nextRunAt).toLocaleString())
+        : '当前未启用定时任务'
+      if (s.lastRunAt) {
+        stateText += ' · 上次触发：' + new Date(s.lastRunAt).toLocaleString() + (s.lastResult ? '（' + s.lastResult + '）' : '')
+      }
+      $('schedState').textContent = stateText
+      $('scheduleModal').classList.remove('hidden')
+    } catch (err) { toast(err.message, true) }
+  })
+
+  $('scheduleForm').addEventListener('submit', async function (e) {
+    e.preventDefault()
+    try {
+      var body = {
+        enabled: $('schedEnabled').checked,
+        time: $('schedTime').value,
+        account: $('schedAccount').value || null
+      }
+      await api('/api/schedule', { method: 'POST', body: JSON.stringify(body) })
+      $('scheduleModal').classList.add('hidden')
+      toast('定时任务设置已保存')
     } catch (err) { toast(err.message, true) }
   })
 })()

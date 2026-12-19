@@ -3,10 +3,14 @@
 // 用法：bun scripts/spark-board.ts
 // 安全：默认只监听 127.0.0.1；对外暴露时请设置 SPARK_BOARD_TOKEN 或通过反向代理加认证。
 import 'dotenv/config'
+import dayjs from 'dayjs'
+import utc from 'dayjs/plugin/utc'
+import timezone from 'dayjs/plugin/timezone'
 import { Database } from 'bun:sqlite'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
+import { dirname, join } from 'node:path'
 import {
   ACCOUNTS_FILE_NAME,
   loadAccountsConfig,
@@ -16,10 +20,15 @@ import {
 } from '../src/config'
 import { resolveAccountStatuses, type AccountStatusSummary } from '../src/account-status'
 import { bunExecutable, lanPageUrls, withVirtualDisplay } from '../src/runtime'
-import { renderBoardPage, type FriendSeries, type RunEntry } from './board-page'
+import { renderBoardPage, type ArtifactInfo, type FriendSeries, type RunEntry } from './board-page'
+
+dayjs.extend(utc)
+dayjs.extend(timezone)
 
 const DB_PATH = process.env.SPARK_DB_PATH || 'data/spark.db'
 const RUNS_PATH = process.env.SPARK_RUNS_PATH || 'data/runs.jsonl'
+const ARTIFACT_DIRECTORY = 'artifacts'
+const SCHEDULE_PATH = process.env.SPARK_SCHEDULE_PATH || 'data/schedule.json'
 const PORT = Number(process.env.SPARK_BOARD_PORT ?? 8095)
 const HOST = process.env.SPARK_BOARD_HOST ?? '127.0.0.1'
 const BOARD_TOKEN = process.env.SPARK_BOARD_TOKEN?.trim() ?? ''
@@ -34,10 +43,24 @@ interface Row {
 
 interface EditableAccount {
   name: string
+  enabled: boolean
   targetMode: 'auto' | 'static'
   targetNames: string[]
   targetExclude: string[]
   messageTemplate: string
+}
+
+interface ScheduleConfig {
+  enabled: boolean
+  time: string
+  account: string | null
+  lastRunDate: string | undefined
+  lastRunAt: string | undefined
+  lastResult: string | undefined
+}
+
+interface ScheduleInfo extends ScheduleConfig {
+  nextRunAt: string | null
 }
 
 type JobType = 'run' | 'verify' | 'collect' | 'login' | 'loginAll'
@@ -240,6 +263,7 @@ function handleGetConfig(): Response {
 
   const accounts: EditableAccount[] = (loaded?.accounts ?? []).map((raw) => ({
     name: readAccountName(raw),
+    enabled: raw.enabled !== false,
     targetMode: raw.targetMode === 'static' ? 'static' : 'auto',
     targetNames: rawNameList(raw.targetNames),
     targetExclude: rawNameList(raw.targetExclude),
@@ -270,17 +294,13 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
   throw new HttpError(400, '请求内容不是合法的 JSON 对象')
 }
 
-async function handleSaveAccounts(request: Request): Promise<Response> {
-  const body = await readJsonBody(request)
+function saveAccountsList(accountsInput: unknown[]): RawAccountConfig[] {
   const loaded = loadAccountsConfig()
   if (loaded !== null && loaded.source !== ACCOUNTS_FILE_NAME) {
     throw new HttpError(
       409,
       `当前账号配置来自 ${loaded.source}，面板不能直接写入。请运行 bun run setup 迁移到 accounts.json，或直接编辑该配置。`,
     )
-  }
-  if (!Array.isArray(body.accounts)) {
-    throw new HttpError(400, 'accounts 必须是数组')
   }
 
   const existing = loaded?.accounts ?? []
@@ -292,7 +312,7 @@ async function handleSaveAccounts(request: Request): Promise<Response> {
   const result: RawAccountConfig[] = []
   const seen = new Set<string>()
 
-  for (const item of body.accounts) {
+  for (const item of accountsInput) {
     if (typeof item !== 'object' || item === null || Array.isArray(item)) {
       throw new HttpError(400, '账号项必须是对象')
     }
@@ -319,6 +339,14 @@ async function handleSaveAccounts(request: Request): Promise<Response> {
     const raw: RawAccountConfig = previous ? { ...previous } : {}
     raw.name = name
     raw.targetMode = mode
+
+    if (typeof obj.enabled === 'boolean') {
+      if (obj.enabled) {
+        delete raw.enabled
+      } else {
+        raw.enabled = false
+      }
+    }
 
     if (mode === 'static') {
       const targets = parseNameList(obj.targetNames ?? [], `账号「${name}」的 targetNames`)
@@ -348,6 +376,15 @@ async function handleSaveAccounts(request: Request): Promise<Response> {
   }
 
   writeFileSync(ACCOUNTS_FILE_NAME, `${JSON.stringify(result, null, 2)}\n`, 'utf8')
+  return result
+}
+
+async function handleSaveAccounts(request: Request): Promise<Response> {
+  const body = await readJsonBody(request)
+  if (!Array.isArray(body.accounts)) {
+    throw new HttpError(400, 'accounts 必须是数组')
+  }
+  const result = saveAccountsList(body.accounts)
   return Response.json({ ok: true, count: result.length })
 }
 
@@ -403,8 +440,7 @@ function updateEnvFile(updates: Record<string, string | undefined>): void {
   }
 }
 
-async function handleSaveSettings(request: Request): Promise<Response> {
-  const body = await readJsonBody(request)
+function applySettingsPayload(body: Record<string, unknown>): Record<string, string | undefined> {
   const updates: Record<string, string | undefined> = {}
 
   if (typeof body.messageTemplate === 'string') {
@@ -422,8 +458,280 @@ async function handleSaveSettings(request: Request): Promise<Response> {
     updates.SPARK_DAILY_DIGEST = body.sparkDailyDigest ? 'true' : 'false'
   }
 
-  updateEnvFile(updates)
+  return updates
+}
+
+async function handleSaveSettings(request: Request): Promise<Response> {
+  const body = await readJsonBody(request)
+  updateEnvFile(applySettingsPayload(body))
   return Response.json({ ok: true, settings: handleGetSettings() })
+}
+
+function buildBackupPayload(): Record<string, unknown> {
+  const loaded = loadAccountsConfig()
+  const accounts: EditableAccount[] = (loaded?.accounts ?? []).map((raw) => ({
+    name: readAccountName(raw),
+    enabled: raw.enabled !== false,
+    targetMode: raw.targetMode === 'static' ? 'static' : 'auto',
+    targetNames: rawNameList(raw.targetNames),
+    targetExclude: rawNameList(raw.targetExclude),
+    messageTemplate: typeof raw.messageTemplate === 'string' ? raw.messageTemplate : '',
+  }))
+
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    accounts,
+    settings: {
+      messageTemplate: process.env.SPARK_MESSAGE_TEMPLATE ?? '',
+      playwrightHeadless: process.env.PLAYWRIGHT_HEADLESS !== 'false',
+      sparkDailyDigest: process.env.SPARK_DAILY_DIGEST !== 'false',
+    },
+  }
+}
+
+function handleExportBackup(): Response {
+  return new Response(JSON.stringify(buildBackupPayload(), null, 2), {
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'content-disposition': 'attachment; filename="dy-spark-backup.json"',
+      'cache-control': 'no-store',
+    },
+  })
+}
+
+async function handleImportBackup(request: Request): Promise<Response> {
+  const body = await readJsonBody(request)
+  if (!Array.isArray(body.accounts)) {
+    throw new HttpError(400, '备份文件缺少 accounts 数组')
+  }
+  const result = saveAccountsList(body.accounts)
+
+  if (
+    typeof body.settings === 'object' &&
+    body.settings !== null &&
+    !Array.isArray(body.settings)
+  ) {
+    const settings = body.settings as Record<string, unknown>
+    const updates: Record<string, string | undefined> = {}
+    if (typeof settings.messageTemplate === 'string') {
+      updates.SPARK_MESSAGE_TEMPLATE = settings.messageTemplate.trim()
+    }
+    if (typeof settings.playwrightHeadless === 'boolean') {
+      updates.PLAYWRIGHT_HEADLESS = settings.playwrightHeadless ? 'true' : 'false'
+    }
+    if (typeof settings.sparkDailyDigest === 'boolean') {
+      updates.SPARK_DAILY_DIGEST = settings.sparkDailyDigest ? 'true' : 'false'
+    }
+    if (Object.keys(updates).length > 0) {
+      updateEnvFile(updates)
+    }
+  }
+
+  return Response.json({ ok: true, count: result.length })
+}
+
+function loadArtifacts(limit = 12): ArtifactInfo[] {
+  if (!existsSync(ARTIFACT_DIRECTORY)) {
+    return []
+  }
+  try {
+    return readdirSync(ARTIFACT_DIRECTORY, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /\.(png|jpe?g|webp)$/i.test(entry.name))
+      .map((entry) => {
+        const info = statSync(join(ARTIFACT_DIRECTORY, entry.name))
+        return { name: entry.name, size: info.size, mtime: info.mtimeMs }
+      })
+      .sort((left, right) => right.mtime - left.mtime)
+      .slice(0, limit)
+  } catch {
+    return []
+  }
+}
+
+function artifactContentType(name: string): string {
+  if (/\.jpe?g$/i.test(name)) {
+    return 'image/jpeg'
+  }
+  if (/\.webp$/i.test(name)) {
+    return 'image/webp'
+  }
+  return 'image/png'
+}
+
+function serveArtifact(rawName: string): Response {
+  let name: string
+  try {
+    name = decodeURIComponent(rawName)
+  } catch {
+    return new Response('not found', { status: 404 })
+  }
+  if (
+    !name ||
+    name.includes('/') ||
+    name.includes('\\') ||
+    name.includes('..') ||
+    !/\.(png|jpe?g|webp)$/i.test(name)
+  ) {
+    return new Response('not found', { status: 404 })
+  }
+  const filePath = join(ARTIFACT_DIRECTORY, name)
+  if (!existsSync(filePath)) {
+    return new Response('not found', { status: 404 })
+  }
+  return new Response(readFileSync(filePath), {
+    headers: {
+      'content-type': artifactContentType(name),
+      'cache-control': 'no-store',
+    },
+  })
+}
+
+function defaultSchedule(): ScheduleConfig {
+  return {
+    enabled: false,
+    time: '00:10',
+    account: null,
+    lastRunDate: undefined,
+    lastRunAt: undefined,
+    lastResult: undefined,
+  }
+}
+
+function loadSchedule(): ScheduleConfig {
+  const base = defaultSchedule()
+  if (!existsSync(SCHEDULE_PATH)) {
+    return base
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(SCHEDULE_PATH, 'utf8')) as Record<string, unknown>
+    const time =
+      typeof parsed.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(parsed.time)
+        ? parsed.time
+        : base.time
+    return {
+      enabled: parsed.enabled === true,
+      time,
+      account:
+        typeof parsed.account === 'string' && parsed.account.trim() ? parsed.account.trim() : null,
+      lastRunDate: typeof parsed.lastRunDate === 'string' ? parsed.lastRunDate : undefined,
+      lastRunAt: typeof parsed.lastRunAt === 'string' ? parsed.lastRunAt : undefined,
+      lastResult: typeof parsed.lastResult === 'string' ? parsed.lastResult : undefined,
+    }
+  } catch {
+    return base
+  }
+}
+
+function saveSchedule(schedule: ScheduleConfig): void {
+  mkdirSync(dirname(SCHEDULE_PATH), { recursive: true })
+  writeFileSync(SCHEDULE_PATH, `${JSON.stringify(schedule, null, 2)}\n`, 'utf8')
+}
+
+function beijingNow(): { date: string; time: string } {
+  const now = dayjs().tz('Asia/Shanghai')
+  return { date: now.format('YYYY-MM-DD'), time: now.format('HH:mm') }
+}
+
+function calculateNextRun(time: string, enabled: boolean): string | null {
+  if (!enabled) {
+    return null
+  }
+  const [hourText, minuteText] = time.split(':')
+  const hour = Number(hourText ?? 0)
+  const minute = Number(minuteText ?? 0)
+  const now = dayjs().tz('Asia/Shanghai')
+  let next = now.startOf('day').add(hour, 'hour').add(minute, 'minute')
+  if (!next.isAfter(now)) {
+    next = next.add(1, 'day')
+  }
+  return next.toISOString()
+}
+
+function serializeSchedule(schedule: ScheduleConfig): ScheduleInfo {
+  return {
+    ...schedule,
+    nextRunAt: calculateNextRun(schedule.time, schedule.enabled),
+  }
+}
+
+function handleGetSchedule(): Response {
+  return Response.json(serializeSchedule(loadSchedule()))
+}
+
+async function handleSaveSchedule(request: Request): Promise<Response> {
+  const body = await readJsonBody(request)
+  const current = loadSchedule()
+  const time = typeof body.time === 'string' ? body.time.trim() : current.time
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+    throw new HttpError(400, '定时时间格式必须是 HH:MM（24 小时制）')
+  }
+  const enabled = typeof body.enabled === 'boolean' ? body.enabled : current.enabled
+  let account: string | null = current.account
+  if (body.account === null || body.account === '') {
+    account = null
+  } else if (typeof body.account === 'string') {
+    const name = body.account.trim()
+    const target = resolveAccountStatuses().accounts.find((item) => item.name === name)
+    if (!target) {
+      throw new HttpError(400, `找不到账号：${name}`)
+    }
+    if (!target.enabled) {
+      throw new HttpError(400, `账号「${name}」已禁用，请先启用或选择全部已启用账号`)
+    }
+    account = name
+  }
+
+  const next: ScheduleConfig = { ...current, enabled, time, account }
+  saveSchedule(next)
+  return Response.json({ ok: true, schedule: serializeSchedule(next) })
+}
+
+let scheduleBusy = false
+
+async function checkSchedule(): Promise<void> {
+  if (scheduleBusy) {
+    return
+  }
+  const schedule = loadSchedule()
+  if (!schedule.enabled) {
+    return
+  }
+  const now = beijingNow()
+  if (now.time !== schedule.time || schedule.lastRunDate === now.date) {
+    return
+  }
+  if (currentJob?.status === 'running') {
+    return
+  }
+  scheduleBusy = true
+  try {
+    schedule.lastRunDate = now.date
+    schedule.lastRunAt = new Date().toISOString()
+    schedule.lastResult = 'running'
+    saveSchedule(schedule)
+    await startJob('run', schedule.account)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    schedule.lastResult = `failed: ${message}`.slice(0, 200)
+    saveSchedule(schedule)
+    console.error(`[定时任务] 启动失败：${message}`)
+  } finally {
+    scheduleBusy = false
+  }
+}
+
+function updateScheduleResult(status: string): void {
+  try {
+    const schedule = loadSchedule()
+    if (!schedule.lastRunAt) {
+      return
+    }
+    schedule.lastResult = status
+    saveSchedule(schedule)
+  } catch {
+    // 忽略定时状态写入失败，不影响主任务
+  }
 }
 
 function findFreePort(start: number): Promise<number> {
@@ -497,6 +805,20 @@ async function startJob(typeRaw: unknown, accountRaw: unknown): Promise<JobInfo>
     }
   } else if (account && configured.length > 0 && !configured.includes(account)) {
     throw new HttpError(400, `找不到账号：${account}`)
+  }
+
+  const targetAccount = account ? summary.accounts.find((item) => item.name === account) : undefined
+  if (type === 'run') {
+    if (targetAccount && !targetAccount.enabled) {
+      throw new HttpError(400, `账号「${account}」已禁用，请先启用后再续火`)
+    }
+    if (
+      !account &&
+      summary.accounts.length > 0 &&
+      summary.accounts.every((item) => !item.enabled)
+    ) {
+      throw new HttpError(400, '所有账号都已禁用，请先启用至少一个账号')
+    }
   }
 
   let command = bunExecutable()
@@ -584,6 +906,9 @@ async function startJob(typeRaw: unknown, accountRaw: unknown): Promise<JobInfo>
     }
     appendJobLog(job, `\n[任务结束] exit=${code ?? 'null'}${signal ? ` signal=${signal}` : ''}\n`)
     job.child = undefined
+    if (job.type === 'run') {
+      updateScheduleResult(job.status)
+    }
   }
 
   child.stdout?.on('data', (chunk: Buffer | string) => appendJobLog(job, chunk.toString()))
@@ -699,6 +1024,30 @@ Bun.serve({
         return await handleSaveSettings(request)
       }
 
+      if (url.pathname === '/api/backup' && request.method === 'GET') {
+        return handleExportBackup()
+      }
+
+      if (url.pathname === '/api/backup/import' && request.method === 'POST') {
+        return await handleImportBackup(request)
+      }
+
+      if (url.pathname === '/api/schedule' && request.method === 'GET') {
+        return handleGetSchedule()
+      }
+
+      if (url.pathname === '/api/schedule' && request.method === 'POST') {
+        return await handleSaveSchedule(request)
+      }
+
+      if (url.pathname === '/api/artifacts' && request.method === 'GET') {
+        return Response.json({ artifacts: loadArtifacts() })
+      }
+
+      if (url.pathname.startsWith('/api/artifacts/') && request.method === 'GET') {
+        return serveArtifact(url.pathname.slice('/api/artifacts/'.length))
+      }
+
       if (url.pathname === '/api/data' && request.method === 'GET') {
         const statusSummary = resolveAccountStatuses()
         const selected = normalizeSelected(url.searchParams.get('account'), statusSummary)
@@ -709,6 +1058,7 @@ Bun.serve({
           series: selected ? series.filter((item) => item.account === selected) : series,
           accounts: statusSummary.accounts.map((account) => ({
             name: account.name,
+            enabled: account.enabled,
             targetMode: account.targetMode,
             loggedIn: account.login.loggedIn,
             nickname: account.meta?.nickname,
@@ -741,6 +1091,7 @@ Bun.serve({
             allSeries,
             days,
             runs,
+            artifacts: loadArtifacts(),
             editableAccounts: edit.editable,
             editableReason: edit.reason,
             runsPath: RUNS_PATH,
@@ -780,3 +1131,7 @@ if (BOARD_TOKEN) {
   console.log('已启用 SPARK_BOARD_TOKEN 访问令牌（首次打开请使用 /?token=你的令牌）')
 }
 console.log(`火花看板与完整控制面板已启动：http://${HOST}:${PORT}`)
+setInterval(() => {
+  void checkSchedule()
+}, 15000)
+void checkSchedule()

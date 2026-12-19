@@ -136,7 +136,9 @@ if (!loaded) {
       targetText = `自动识别火花好友，排除：${formatList(account.targetExclude)}`
     }
 
-    console.log(`\n  ${index + 1}) ${name}`)
+    console.log(
+      `\n  ${index + 1}) ${name}${account.enabled === false ? '（已禁用，自动续火将跳过）' : ''}`,
+    )
     console.log(`     模式：${mode}（${targetText}）`)
     console.log(`     登录：${loginText}`)
     const metaText = describeMeta(name)

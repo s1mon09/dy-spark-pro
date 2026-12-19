@@ -127,6 +127,7 @@ async function buildStatus(): Promise<JsonObject> {
     configError: summary.error ?? null,
     accounts: summary.accounts.map((account) => ({
       name: account.name,
+      enabled: account.enabled,
       targetMode: account.targetMode,
       targetNames: account.targetMode === 'static' ? account.targetNames : undefined,
       targetExclude: account.targetExclude,

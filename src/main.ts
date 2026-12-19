@@ -111,6 +111,7 @@ interface DouyinAccount {
   targetMode: TargetMode
   targetExclude: string[]
   messageTemplate: string | undefined
+  enabled: boolean
 }
 
 /**
@@ -124,7 +125,8 @@ async function main(): Promise<void> {
   const globalMessageTemplate = resolveSparkMessageTemplate()
   const allAccounts = resolveDouyinAccounts(globalMessageTemplate)
   const accountFilter = resolveCliAccountFilter()
-  let accounts = allAccounts
+  const disabledAccounts = allAccounts.filter((account) => !account.enabled)
+  let accounts = allAccounts.filter((account) => account.enabled)
   if (accountFilter.length > 0) {
     const available = allAccounts.map((account) => account.name)
     const unknown = accountFilter.filter((name) => !available.includes(name))
@@ -133,8 +135,22 @@ async function main(): Promise<void> {
         `找不到指定账号：${unknown.join('、')}（当前已配置：${available.join('、')}）`,
       )
     }
-    accounts = allAccounts.filter((account) => accountFilter.includes(account.name))
+    const disabledRequested = accountFilter.filter((name) =>
+      disabledAccounts.some((account) => account.name === name),
+    )
+    if (disabledRequested.length > 0) {
+      throw new Error(
+        `账号已禁用：${disabledRequested.join('、')}。请在 accounts.json 或看板中启用后再运行`,
+      )
+    }
+    accounts = accounts.filter((account) => accountFilter.includes(account.name))
     console.log(`仅执行指定账号：${accounts.map((account) => account.name).join('、')}`)
+  } else if (disabledAccounts.length > 0) {
+    console.log(`已禁用的账号将跳过：${disabledAccounts.map((account) => account.name).join('、')}`)
+  }
+  if (accounts.length === 0) {
+    console.log(disabledAccounts.length > 0 ? '所有账号都已禁用，本次不执行' : '没有可执行的账号')
+    return
   }
   // 白天兜底重试时，如果当天已经全部发过，就不必再启动浏览器。
   const pendingAccounts: DouyinAccount[] = []
@@ -1569,6 +1585,7 @@ function resolveDouyinAccounts(globalMessageTemplate: string | undefined): Douyi
         targetMode: legacyTargetMode,
         targetExclude,
         messageTemplate: globalMessageTemplate,
+        enabled: true,
       },
     ]
   }
@@ -1599,13 +1616,16 @@ function resolveDouyinAccounts(globalMessageTemplate: string | undefined): Douyi
       accountValue.targetExclude !== undefined && accountValue.targetExclude !== null
         ? resolveStringArray(accountValue.targetExclude, `${sourceName}.targetExclude`)
         : targetExclude
+    const enabled = resolveAccountEnabled(accountValue.enabled, `${sourceName}.enabled`)
 
     return {
       name,
-      cookies:
-        accountValue.cookie !== undefined && accountValue.cookie !== null
+      // 已禁用账号不会执行续火，因此不需要强制要求登录 Cookie 存在。
+      cookies: enabled
+        ? accountValue.cookie !== undefined && accountValue.cookie !== null
           ? resolveCookieArray(accountValue.cookie, `${sourceName}.cookie`)
-          : resolveAccountCookiesFromFile(cookieFile, name, profileDir !== undefined),
+          : resolveAccountCookiesFromFile(cookieFile, name, profileDir !== undefined)
+        : [],
       profileDir,
       targetNames:
         accountTargetMode === 'auto'
@@ -1618,8 +1638,28 @@ function resolveDouyinAccounts(globalMessageTemplate: string | undefined): Douyi
         `${sourceName}.messageTemplate`,
         globalMessageTemplate,
       ),
+      enabled,
     }
   })
+}
+
+/**
+ * 解析账号是否启用；未配置时默认启用，关闭后自动续火会跳过该账号。
+ */
+function resolveAccountEnabled(value: unknown, sourceName: string): boolean {
+  if (value === undefined || value === null) {
+    return true
+  }
+  if (typeof value === 'boolean') {
+    return value
+  }
+  if (value === 'true' || value === '1') {
+    return true
+  }
+  if (value === 'false' || value === '0') {
+    return false
+  }
+  throw new Error(`${sourceName} 必须是 true 或 false`)
 }
 
 /**

@@ -45,6 +45,7 @@ export interface AccountLoginStatus {
 export interface AccountStatus {
   name: string
   raw: RawAccountConfig
+  enabled: boolean
   targetMode: 'auto' | 'static'
   targetNames: string[]
   targetExclude: string[]
@@ -281,6 +282,7 @@ function buildAccountStatus(
   return {
     name: accountName,
     raw,
+    enabled: raw.enabled !== false,
     targetMode,
     targetNames,
     targetExclude,
